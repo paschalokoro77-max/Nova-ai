@@ -5,6 +5,7 @@ import type {
   BrokerAccountContext,
   BrokerAccountRiskLimits,
   BrokerAssetClass,
+  BrokerAssetInfo,
   BrokerCandle,
   BrokerCapabilities,
   BrokerConnectionState,
@@ -12,7 +13,9 @@ import type {
   BrokerCredentialsInput,
   BrokerEnvironment,
   BrokerId,
+  BrokerInstrumentStatus,
   BrokerOrderPlacementResult,
+  BrokerOrderReconciliationResult,
   BrokerOrderRecord,
   BrokerOrderRequest,
   BrokerOrderType,
@@ -22,9 +25,15 @@ import type {
   BrokerStatusSnapshot,
   BrokerTradeHistoryResult,
   InstrumentCompatibilityResult,
+  IqAvailableWallet,
+  IqConnectFlowAttempt,
   ManagedBrokerAccountPublic,
+  UnifiedBrokerCatalogueSummary,
+  UnifiedMarketInstrument,
+  UnifiedMarketsCatalogueResponse,
 } from './types.ts';
 import { BrokerRegistry } from './registry.ts';
+import { IQOptionAdapter, IqConnectorRateLimitError, normalizeAvailableWallets, sanitizeIqDiagnosticMessage, getIqConnectorCooldown } from './iqOption.ts';
 import { getSupabaseAdmin } from '../supabaseAdmin.ts';
 import {
   resolveAccountBucket,
@@ -77,6 +86,9 @@ interface StoredAccountInternal {
   lastCheckedAt: string | null;
   lastSyncedAt: string | null;
   lastError: string | null;
+  autoReconnectEnabled?: boolean;
+  preferredBalanceId?: string | null;
+  preferredMode?: 'PRACTICE' | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -122,7 +134,8 @@ function buildCredentialHint(creds: BrokerCredentialsInput): string | null {
 
 function hasAnyCredentialValue(creds: BrokerCredentialsInput): boolean {
   return Boolean(
-    creds.apiKey?.trim() ||
+    creds.email?.trim() ||
+      creds.apiKey?.trim() ||
       creds.apiSecret?.trim() ||
       creds.accessToken?.trim() ||
       creds.accountNumber?.trim() ||
@@ -139,6 +152,16 @@ export class BrokerConnectionManager {
   private readonly hydratedUsers = new Set<string>();
   private readonly pendingHydrations = new Map<string, Promise<UserBrokerStore>>();
   private readonly inflightAccountOps = new Map<string, Promise<ManagedBrokerAccountPublic>>();
+  private readonly inflightUnifiedCatalogue = new Map<string, Promise<UnifiedMarketsCatalogueResponse>>();
+  private readonly inflightAutoReconnects = new Map<string, Promise<void>>();
+  private readonly autoReconnectState = new Map<
+    string,
+    { consecutiveFailures: number; nextRetryAtMs: number; lastAttemptAtMs: number }
+  >();
+  private readonly latestIqWallets = new Map<
+    string,
+    { availableWallets: IqAvailableWallet[]; walletSelectionRequired: boolean }
+  >();
   private readonly vaultKey: Buffer;
   private lastPersistenceError: string | null = null;
   private vaultTableUnavailable = false;
@@ -195,18 +218,25 @@ export class BrokerConnectionManager {
     return `${iv.toString('base64')}.${tag.toString('base64')}.${encrypted.toString('base64')}`;
   }
 
-  private decryptCredentials(payload: string | null): BrokerCredentialsInput {
-    if (!payload) return {};
+  private decryptCredentialsWithMeta(payload: string | null): {
+    credentials: BrokerCredentialsInput;
+    decryptFailed: boolean;
+  } {
+    if (!payload) return { credentials: {}, decryptFailed: false };
     try {
       const [ivB64, tagB64, dataB64] = payload.split('.');
-      if (!ivB64 || !tagB64 || !dataB64) return {};
+      if (!ivB64 || !tagB64 || !dataB64) return { credentials: {}, decryptFailed: true };
       const decipher = crypto.createDecipheriv('aes-256-gcm', this.vaultKey, Buffer.from(ivB64, 'base64'));
       decipher.setAuthTag(Buffer.from(tagB64, 'base64'));
       const plain = Buffer.concat([decipher.update(Buffer.from(dataB64, 'base64')), decipher.final()]).toString('utf8');
-      return JSON.parse(plain) as BrokerCredentialsInput;
+      return { credentials: JSON.parse(plain) as BrokerCredentialsInput, decryptFailed: false };
     } catch {
-      return {};
+      return { credentials: {}, decryptFailed: true };
     }
+  }
+
+  private decryptCredentials(payload: string | null): BrokerCredentialsInput {
+    return this.decryptCredentialsWithMeta(payload).credentials;
   }
 
   private normalizeUserId(userId?: string): string {
@@ -249,6 +279,15 @@ export class BrokerConnectionManager {
     // Remove any out-of-scope legacy brokers persisted prior to the MT5 + IQ Option scope lock
     store.accounts = store.accounts.filter((a) => a.brokerId === 'mt5' || a.brokerId === 'iq_option');
     store.orders = store.orders.filter((o) => o.brokerId === 'mt5' || o.brokerId === 'iq_option');
+
+    // Deduplicate IQ Option accounts: keep only the single authoritative/active account record
+    const iqAccounts = store.accounts.filter((a) => a.brokerId === 'iq_option');
+    if (iqAccounts.length > 1) {
+      const authId = this.findAuthoritativeIqAccountId(store);
+      const authoritative = store.accounts.find((a) => a.id === authId) || iqAccounts[0];
+      store.accounts = store.accounts.filter((a) => a.brokerId !== 'iq_option' || a.id === authoritative.id);
+    }
+
     if (store.activeAccountId && !store.accounts.some((a) => a.id === store.activeAccountId)) {
       store.activeAccountId = null;
       store.autoExecuteBrokerDemo = false;
@@ -352,6 +391,12 @@ export class BrokerConnectionManager {
       lastCheckedAt: acct.lastCheckedAt,
       lastSyncedAt: acct.lastSyncedAt,
       lastError: acct.lastError,
+      autoReconnectEnabled: Boolean(acct.autoReconnectEnabled),
+      preferredBalanceId:
+        typeof acct.preferredBalanceId === 'string' && acct.preferredBalanceId.trim()
+          ? acct.preferredBalanceId.trim()
+          : null,
+      preferredMode: acct.preferredMode === 'PRACTICE' ? 'PRACTICE' : null,
       createdAt: acct.createdAt,
       updatedAt: acct.updatedAt,
     };
@@ -658,6 +703,7 @@ export class BrokerConnectionManager {
 
   private toContext(acct: StoredAccountInternal): BrokerAccountContext {
     return {
+      userId: acct.userId,
       accountId: acct.id,
       brokerId: acct.brokerId,
       label: acct.label,
@@ -717,6 +763,31 @@ export class BrokerConnectionManager {
     const hasVault = hasAnyCredentialValue(decrypted);
     const hasEnv = this.hasEnvFallback(acct.brokerId);
 
+    const walletKey = `${acct.userId}:${acct.id}`;
+    const walletCache = this.latestIqWallets.get(walletKey);
+    const reconState = this.autoReconnectState.get(walletKey);
+    const availableWallets =
+      diagnostics?.availableWallets ?? walletCache?.availableWallets;
+    const walletSelectionRequired =
+      diagnostics?.walletSelectionRequired ?? walletCache?.walletSelectionRequired;
+    const enrichedDiagnostics = diagnostics
+      ? {
+          ...diagnostics,
+          ...(availableWallets !== undefined ? { availableWallets } : {}),
+          ...(walletSelectionRequired !== undefined ? { walletSelectionRequired } : {}),
+          ...(acct.brokerId === 'iq_option'
+            ? {
+                autoReconnectEnabled: Boolean(acct.autoReconnectEnabled),
+                autoReconnectNextRetryAt:
+                  reconState && reconState.nextRetryAtMs > Date.now()
+                    ? new Date(reconState.nextRetryAtMs).toISOString()
+                    : null,
+                autoReconnectConsecutiveFailures: reconState?.consecutiveFailures ?? 0,
+              }
+            : {}),
+        }
+      : undefined;
+
     return {
       id: acct.id,
       userId: acct.userId,
@@ -735,14 +806,23 @@ export class BrokerConnectionManager {
       maskedCredentialHint: acct.maskedCredentialHint || (hasEnv ? 'Server Environment' : null),
       credentialSource: hasVault ? 'user_vault' : hasEnv ? 'server_env' : 'none',
       capabilities,
-      limitations: diagnostics?.warnings || [],
-      diagnostics,
+      limitations: enrichedDiagnostics?.warnings || [],
+      diagnostics: enrichedDiagnostics,
       riskLimits: { ...acct.riskLimits },
       dailyOrdersCount: acct.dailyOrdersCount,
       dailySimulatedLoss: Number(acct.dailySimulatedLoss.toFixed(2)),
       lastCheckedAt: acct.lastCheckedAt,
       lastSyncedAt: acct.lastSyncedAt,
       lastError: acct.lastError,
+      ...(acct.brokerId === 'iq_option'
+        ? {
+            availableWallets: availableWallets ?? [],
+            walletSelectionRequired: Boolean(walletSelectionRequired),
+            autoReconnectEnabled: Boolean(acct.autoReconnectEnabled),
+            preferredBalanceId: acct.preferredBalanceId ?? null,
+            preferredMode: acct.preferredMode ?? null,
+          }
+        : {}),
       createdAt: acct.createdAt,
       updatedAt: acct.updatedAt,
     };
@@ -796,14 +876,376 @@ export class BrokerConnectionManager {
     return sorted[0]?.id ?? null;
   }
 
+  private applyIqStatusSnapshotToAccount(
+    store: UserBrokerStore,
+    acct: StoredAccountInternal,
+    snap: BrokerStatusSnapshot,
+    now: string
+  ): boolean {
+    const prevSnapshot = {
+      connected: acct.connected,
+      status: acct.status,
+      accountType: acct.accountType,
+      environment: acct.environment,
+      externalAccountId: acct.externalAccountId,
+      balance: acct.balance,
+      equity: acct.equity,
+      currency: acct.currency,
+      lastError: acct.lastError,
+    };
+
+    const errLower = (snap.diagnostics?.lastConnectorError || snap.message || '').toLowerCase();
+    const recentSyncAgeMs = acct.lastSyncedAt ? Date.now() - new Date(acct.lastSyncedAt).getTime() : Infinity;
+    const isRateLimited =
+      Boolean(snap.diagnostics?.rateLimited) ||
+      errLower.includes('http 429') ||
+      errLower.includes('rate-limited') ||
+      errLower.includes('rate limited');
+
+    // A temporary timeout must NOT overwrite a healthy authenticated IQ Option session.
+    // Rate-limited (HTTP 429) responses are NEVER shown as verified/connected — they move to GATEWAY RATE LIMITED.
+    const isTransientUnreachableOnHealthy =
+      acct.connected &&
+      !snap.connected &&
+      !snap.diagnostics?.reachable &&
+      !isRateLimited &&
+      recentSyncAgeMs < 90_000 &&
+      (errLower.includes('timeout') ||
+        errLower.includes('timed out') ||
+        errLower.includes('aborted') ||
+        errLower.includes('busy') ||
+        errLower.includes('http 50'));
+
+    if (isTransientUnreachableOnHealthy) {
+      acct.lastCheckedAt = now;
+      acct.lastError = `Temporary connector timeout (${snap.diagnostics?.lastConnectorError || 'delayed response'}); healthy session preserved.`;
+      acct.updatedAt = now;
+    } else if (isRateLimited) {
+      acct.connected = false;
+      acct.status = 'GATEWAY RATE LIMITED';
+      acct.accountType = null;
+      acct.externalAccountId = null;
+      acct.balance = null;
+      acct.equity = null;
+      acct.lastCheckedAt = now;
+      acct.lastError =
+        snap.diagnostics?.lastConnectorError ||
+        snap.message ||
+        'IQ Option connector gateway temporarily rate-limited (HTTP 429). Session unverified until gateway recovers.';
+      acct.updatedAt = now;
+      if (store.activeAccountId === acct.id) {
+        store.autoExecuteBrokerDemo = false;
+      }
+    } else {
+      const prevType = (acct.accountType || '').trim().toUpperCase() || null;
+      const prevExternalId = acct.externalAccountId || null;
+      const snapType = (snap.accountType || '').trim().toUpperCase();
+      const snapExternalId =
+        typeof snap.externalAccountId === 'string' && snap.externalAccountId.trim()
+          ? snap.externalAccountId.trim()
+          : null;
+      const verifiedIq = Boolean(
+        snap.connected &&
+          (snapType === 'REAL' || snapType === 'PRACTICE') &&
+          snapExternalId !== null &&
+          snap.accountVerified !== false
+      );
+      const nextType = verifiedIq ? snapType : snapType === 'UNVERIFIED' ? 'UNVERIFIED' : null;
+      const nextExternalId = verifiedIq ? snapExternalId : null;
+      const accountSwitched =
+        prevType !== nextType || prevExternalId !== nextExternalId;
+
+      acct.connected = verifiedIq;
+      acct.status = verifiedIq
+        ? 'CONNECTED'
+        : !snap.connectorConfigured
+          ? 'NOT CONFIGURED'
+          : !snap.diagnostics?.reachable
+            ? 'GATEWAY OFFLINE'
+            : nextType === 'UNVERIFIED'
+              ? 'MODE UNVERIFIED'
+              : snap.diagnostics?.lastConnectorError
+                ? 'AUTHENTICATION FAILED'
+                : 'GATEWAY ONLINE';
+      acct.accountType = nextType;
+      acct.environment = verifiedIq && snapType === 'REAL' ? 'real' : 'demo';
+      acct.externalAccountId = nextExternalId;
+
+      const nextBalance = toFiniteBalance(snap.balance);
+      const nextEquity = toFiniteBalance(snap.equity) ?? nextBalance;
+      if (!verifiedIq) {
+        // Never keep a previous account's balance when unverified or disconnected
+        acct.balance = null;
+        acct.equity = null;
+      } else if (accountSwitched) {
+        // Account changed (e.g., Practice -> Real): strictly invalidate previous account's balance!
+        // Zero balance (0) is preserved accurately; missing balance stays null (never old account's balance).
+        acct.balance = nextBalance;
+        acct.equity = nextEquity;
+      } else {
+        // Same verified account ID + type: preserve last valid balance only on temporary balance-read timeout
+        acct.balance = nextBalance ?? acct.balance;
+        acct.equity = nextEquity ?? acct.equity ?? acct.balance;
+      }
+      acct.currency = verifiedIq ? (snap.currency ?? (accountSwitched ? 'USD' : acct.currency)) : acct.currency;
+      acct.lastCheckedAt = now;
+      if (verifiedIq) acct.lastSyncedAt = now;
+      acct.lastError = verifiedIq
+        ? snap.diagnostics?.lastConnectorError || null
+        : nextType === 'UNVERIFIED'
+          ? snap.diagnostics?.lastConnectorError ||
+            snap.message ||
+            'Account Not Verified — IQ Option active account identity or account type could not be verified.'
+          : snap.diagnostics?.lastConnectorError || snap.message;
+      acct.updatedAt = now;
+
+      if (!verifiedIq && store.activeAccountId === acct.id) {
+        store.autoExecuteBrokerDemo = false;
+      }
+    }
+
+    const walletKey = `${acct.userId}:${acct.id}`;
+    if (snap.diagnostics?.authenticated === false && !snap.connected) {
+      this.latestIqWallets.delete(walletKey);
+    } else if (snap.availableWallets !== undefined || snap.walletSelectionRequired !== undefined) {
+      this.latestIqWallets.set(walletKey, {
+        availableWallets: normalizeAvailableWallets(snap.availableWallets),
+        walletSelectionRequired: Boolean(snap.walletSelectionRequired),
+      });
+    }
+
+    return (
+      prevSnapshot.connected !== acct.connected ||
+      prevSnapshot.status !== acct.status ||
+      prevSnapshot.accountType !== acct.accountType ||
+      prevSnapshot.environment !== acct.environment ||
+      prevSnapshot.externalAccountId !== acct.externalAccountId ||
+      prevSnapshot.balance !== acct.balance ||
+      prevSnapshot.equity !== acct.equity ||
+      prevSnapshot.currency !== acct.currency ||
+      prevSnapshot.lastError !== acct.lastError
+    );
+  }
+
+  private getAutoReconnectBaseBackoffMs(): number {
+    const raw = Number(process.env.IQ_AUTO_RECONNECT_BASE_BACKOFF_MS || 15000);
+    return Number.isFinite(raw) && raw >= 50 ? raw : 15000;
+  }
+
+  private shouldAutoReconnectIqAccount(acct: StoredAccountInternal): boolean {
+    if (acct.brokerId !== 'iq_option') return false;
+    if (!acct.autoReconnectEnabled) return false;
+    const decryptedMeta = this.decryptCredentialsWithMeta(acct.encryptedCredentials);
+    if (decryptedMeta.decryptFailed) return false;
+    const creds = decryptedMeta.credentials;
+    const hasVaultCreds = Boolean(creds.email?.trim() && creds.apiSecret?.trim());
+    const hasEnvFallback = this.hasEnvFallback('iq_option');
+    if (!hasVaultCreds && !hasEnvFallback) return false;
+    const key = `${acct.userId}:${acct.id}`;
+    const recon = this.autoReconnectState.get(key);
+    if (recon && Date.now() < recon.nextRetryAtMs) {
+      return false;
+    }
+    const iqAdapter = this.getIqAdapterInstance();
+    if (iqAdapter) {
+      const cfg = (iqAdapter as any).getConfig ? (iqAdapter as any).getConfig(this.toContext(acct)) : null;
+      if (cfg?.url && getIqConnectorCooldown(cfg.url)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  async tryAutoReconnectIqAccount(
+    userId: string,
+    store: UserBrokerStore,
+    acct: StoredAccountInternal
+  ): Promise<void> {
+    if (!this.shouldAutoReconnectIqAccount(acct)) return;
+    const iqAdapter = this.getIqAdapterInstance();
+    if (!iqAdapter) return;
+
+    const key = `${acct.userId}:${acct.id}`;
+    const existing = this.inflightAutoReconnects.get(key);
+    if (existing) return existing;
+
+    const promise = (async () => {
+      const ctx = this.toContext(acct);
+      const now = new Date().toISOString();
+      try {
+        const res = await iqAdapter.connect(ctx, {
+          route: 'direct_adapter',
+          selectedWalletId: acct.preferredMode === 'PRACTICE' ? (acct.preferredBalanceId ?? null) : null,
+          selectedMode: acct.preferredMode === 'PRACTICE' && acct.preferredBalanceId ? 'PRACTICE' : null,
+        });
+        const normType = (res.accountType || '').trim().toUpperCase();
+        const dynId = typeof res.externalAccountId === 'string' && res.externalAccountId.trim() ? res.externalAccountId.trim() : null;
+        const verified = Boolean(res.connected && (normType === 'PRACTICE' || normType === 'REAL') && dynId);
+        const unverified = !verified && normType === 'UNVERIFIED';
+
+        this.latestIqWallets.set(key, {
+          availableWallets: 'availableWallets' in res ? normalizeAvailableWallets(res.availableWallets) : [],
+          walletSelectionRequired: 'walletSelectionRequired' in res ? Boolean(res.walletSelectionRequired) : false,
+        });
+
+        if (verified && dynId) {
+          this.autoReconnectState.delete(key);
+          acct.connected = true;
+          acct.status = 'CONNECTED';
+          acct.accountType = normType;
+          acct.environment = normType === 'REAL' ? 'real' : 'demo';
+          acct.externalAccountId = dynId;
+          acct.balance = toFiniteBalance(res.balance) ?? acct.balance;
+          acct.equity = toFiniteBalance(res.equity) ?? acct.balance;
+          acct.currency = res.currency || acct.currency;
+          acct.lastError = null;
+          acct.lastCheckedAt = now;
+          acct.lastSyncedAt = now;
+          acct.updatedAt = now;
+        } else if (unverified) {
+          this.autoReconnectState.delete(key);
+          acct.connected = false;
+          acct.status = 'MODE UNVERIFIED';
+          acct.accountType = 'UNVERIFIED';
+          acct.externalAccountId = null;
+          acct.balance = null;
+          acct.equity = null;
+          acct.lastError = res.message;
+          acct.lastCheckedAt = now;
+          acct.updatedAt = now;
+          if (store.activeAccountId === acct.id) {
+            store.autoExecuteBrokerDemo = false;
+          }
+        }
+        this.saveStore(userId, store, false);
+        await this.persistStoreToSupabase(userId, store);
+      } catch (err) {
+        const tagged = err as Error & { status?: number; isRateLimited?: boolean; retryAfterMs?: number };
+        const msg = err instanceof Error ? err.message : 'Auto-reconnect failed.';
+        const lower = msg.toLowerCase();
+        const isAuthRejected =
+          tagged?.status === 401 ||
+          lower.includes('invalid password') ||
+          lower.includes('invalid credentials') ||
+          lower.includes('2fa') ||
+          lower.includes('authentication failed');
+
+        if (isAuthRejected) {
+          acct.autoReconnectEnabled = false;
+          this.autoReconnectState.delete(key);
+          acct.connected = false;
+          acct.status = 'AUTHENTICATION FAILED';
+          acct.accountType = null;
+          acct.externalAccountId = null;
+          acct.balance = null;
+          acct.equity = null;
+          acct.lastError = sanitizeIqDiagnosticMessage(msg);
+          acct.lastCheckedAt = now;
+          acct.updatedAt = now;
+          if (store.activeAccountId === acct.id) {
+            store.autoExecuteBrokerDemo = false;
+          }
+        } else {
+          const prev = this.autoReconnectState.get(key);
+          const failures = (prev?.consecutiveFailures || 0) + 1;
+          const baseMs = this.getAutoReconnectBaseBackoffMs();
+          const expDelayMs = Math.min(180_000, baseMs * Math.pow(2, Math.min(failures - 1, 5)));
+          const rateDelayMs =
+            err instanceof IqConnectorRateLimitError || tagged?.isRateLimited || tagged?.status === 429
+              ? Math.max(expDelayMs, Number(tagged?.retryAfterMs || baseMs))
+              : expDelayMs;
+          this.autoReconnectState.set(key, {
+            consecutiveFailures: failures,
+            nextRetryAtMs: Date.now() + rateDelayMs,
+            lastAttemptAtMs: Date.now(),
+          });
+          const isRateLimited =
+            err instanceof IqConnectorRateLimitError || Boolean(tagged?.isRateLimited) || tagged?.status === 429;
+          acct.connected = false;
+          acct.status = isRateLimited ? 'GATEWAY RATE LIMITED' : 'GATEWAY OFFLINE';
+          acct.balance = null;
+          acct.equity = null;
+          acct.lastError = sanitizeIqDiagnosticMessage(msg);
+          acct.lastCheckedAt = now;
+          acct.updatedAt = now;
+          if (store.activeAccountId === acct.id) {
+            store.autoExecuteBrokerDemo = false;
+          }
+        }
+        this.saveStore(userId, store, false);
+        await this.persistStoreToSupabase(userId, store);
+      }
+    })().finally(() => {
+      if (this.inflightAutoReconnects.get(key) === promise) {
+        this.inflightAutoReconnects.delete(key);
+      }
+    });
+    this.inflightAutoReconnects.set(key, promise);
+    return promise;
+  }
+
   async listAccounts(
-    userId: string
+    userId: string,
+    options?: { skipRemoteSync?: boolean }
   ): Promise<{ activeAccountId: string | null; autoExecuteBrokerDemo: boolean; accounts: ManagedBrokerAccountPublic[] }> {
     const store = await this.ensureHydrated(userId);
     const authIqId = this.findAuthoritativeIqAccountId(store);
+    let reconciledIqSnap: BrokerStatusSnapshot | undefined;
+
+    // Keep the authoritative IQ Option account synchronized with the live connector status
+    // using IQOptionAdapter's TTL-cached status check (zero extra upstream polling bursts)
+    // so dashboard account cards and connector status always agree on account switches & zero balances.
+    if (authIqId && !options?.skipRemoteSync) {
+      const authIqAcct = store.accounts.find((a) => a.id === authIqId && a.brokerId === 'iq_option');
+      const iqAdapter = this.registry.get('iq_option');
+      if (authIqAcct && iqAdapter) {
+        const cfg = (iqAdapter as any).getConfig ? (iqAdapter as any).getConfig(this.toContext(authIqAcct)) : null;
+        const activeCooldown = cfg?.url ? getIqConnectorCooldown(cfg.url) : null;
+        if (!activeCooldown) {
+          try {
+            const ctx = this.toContext(authIqAcct);
+            let snap = await iqAdapter.getStatus(ctx, { forceRefresh: false });
+            if (
+              !snap.diagnostics?.authenticated &&
+              !snap.diagnostics?.rateLimited &&
+              this.shouldAutoReconnectIqAccount(authIqAcct)
+            ) {
+              await this.tryAutoReconnectIqAccount(userId, store, authIqAcct);
+              snap = await iqAdapter.getStatus(this.toContext(authIqAcct), { forceRefresh: false });
+            }
+            reconciledIqSnap = snap;
+            // Only mutate/persist when the connector has live state to reconcile or the account was previously connected/unverified/rate-limited
+            const shouldReconcile =
+              snap.connected ||
+              snap.accountType === 'UNVERIFIED' ||
+              Boolean(snap.diagnostics?.rateLimited) ||
+              authIqAcct.connected ||
+              authIqAcct.status === 'MODE UNVERIFIED' ||
+              authIqAcct.status === 'GATEWAY RATE LIMITED';
+            if (shouldReconcile) {
+              const changed = this.applyIqStatusSnapshotToAccount(
+                store,
+                authIqAcct,
+                snap,
+                new Date().toISOString()
+              );
+              if (changed) {
+                this.saveStore(userId, store, false);
+                void this.persistStoreToSupabase(userId, store);
+                void this.syncBrokerSummaryToSupabase(authIqAcct, snap);
+              }
+            }
+          } catch {
+            // Non-fatal: fall back to stored account snapshot if connector query throws unexpectedly
+          }
+        }
+      }
+    }
+
     const list = await Promise.all(
       store.accounts.map(async (a) => {
-        const pub = await this.toPublicAccount(a);
+        const snapForAcct = a.id === authIqId ? reconciledIqSnap : undefined;
+        const pub = await this.toPublicAccount(a, snapForAcct?.diagnostics, snapForAcct);
         if (a.brokerId === 'iq_option') {
           pub.isAuthoritative = a.id === authIqId;
           pub.isStaleDuplicate = a.id !== authIqId && !a.connected;
@@ -816,6 +1258,54 @@ export class BrokerConnectionManager {
       autoExecuteBrokerDemo: Boolean(store.autoExecuteBrokerDemo),
       accounts: list,
     };
+  }
+
+  async reconcileIqAccountFromConnector(
+    userId: string,
+    options?: { forceRefresh?: boolean }
+  ): Promise<void> {
+    const store = await this.ensureHydrated(userId);
+    const authIqId = this.findAuthoritativeIqAccountId(store);
+    if (!authIqId) return;
+    const authIqAcct = store.accounts.find((a) => a.id === authIqId && a.brokerId === 'iq_option');
+    const iqAdapter = this.registry.get('iq_option');
+    if (!authIqAcct || !iqAdapter) return;
+    try {
+      let snap = await iqAdapter.getStatus(this.toContext(authIqAcct), {
+        forceRefresh: Boolean(options?.forceRefresh),
+      });
+      if (
+        !snap.diagnostics?.authenticated &&
+        !snap.diagnostics?.rateLimited &&
+        this.shouldAutoReconnectIqAccount(authIqAcct)
+      ) {
+        await this.tryAutoReconnectIqAccount(userId, store, authIqAcct);
+        snap = await iqAdapter.getStatus(this.toContext(authIqAcct), {
+          forceRefresh: Boolean(options?.forceRefresh),
+        });
+      }
+      const shouldReconcile =
+        snap.connected ||
+        snap.accountType === 'UNVERIFIED' ||
+        Boolean(snap.diagnostics?.rateLimited) ||
+        authIqAcct.connected ||
+        authIqAcct.status === 'MODE UNVERIFIED' ||
+        authIqAcct.status === 'GATEWAY RATE LIMITED';
+      if (!shouldReconcile) return;
+      const changed = this.applyIqStatusSnapshotToAccount(
+        store,
+        authIqAcct,
+        snap,
+        new Date().toISOString()
+      );
+      if (changed) {
+        this.saveStore(userId, store, false);
+        await this.persistStoreToSupabase(userId, store);
+        void this.syncBrokerSummaryToSupabase(authIqAcct, snap);
+      }
+    } catch {
+      // Non-fatal: keep existing store snapshot if connector status check throws
+    }
   }
 
   private findMatchingIqAccountForUpsert(
@@ -924,6 +1414,9 @@ export class BrokerConnectionManager {
         lastCheckedAt: null,
         lastSyncedAt: null,
         lastError: null,
+        autoReconnectEnabled: false,
+        preferredBalanceId: null,
+        preferredMode: null,
         createdAt: now,
         updatedAt: now,
       };
@@ -937,7 +1430,16 @@ export class BrokerConnectionManager {
         target.externalAccountId = input.externalAccountId?.trim() || null;
       }
       if (input.credentials && hasAnyCredentialValue(input.credentials)) {
-        const merged = { ...this.decryptCredentials(target.encryptedCredentials), ...input.credentials };
+        const prevDecrypted = this.decryptCredentials(target.encryptedCredentials);
+        const merged = { ...prevDecrypted, ...input.credentials };
+        const emailChanged =
+          input.credentials.email?.trim() &&
+          prevDecrypted.email?.trim() &&
+          input.credentials.email.trim().toLowerCase() !== prevDecrypted.email.trim().toLowerCase();
+        if (emailChanged) {
+          target.preferredBalanceId = null;
+          target.preferredMode = null;
+        }
         target.encryptedCredentials = this.encryptCredentials(merged);
         target.maskedCredentialHint = buildCredentialHint(merged);
         target.credentialSource = 'user_vault';
@@ -1187,6 +1689,45 @@ export class BrokerConnectionManager {
     };
   }
 
+  getAuthorizedDeviceBrokerSummary(userId: string): {
+    connected: boolean;
+    brokerName: string;
+    accountType: string | null;
+    externalAccountId: string | null;
+    balance: number | null;
+    currency: string | null;
+    realTradingEnabled: boolean;
+    status: string;
+  } | null {
+    const store = this.getStore(userId);
+    const active = store.activeAccountId ? store.accounts.find((a) => a.id === store.activeAccountId) ?? null : null;
+    const authIqId = this.findAuthoritativeIqAccountId(store);
+    const authIq = authIqId ? store.accounts.find((a) => a.id === authIqId) ?? null : null;
+    const candidate =
+      (active && active.connected ? active : null) ||
+      (authIq && authIq.connected ? authIq : null) ||
+      store.accounts.find((a) => a.connected) ||
+      active ||
+      authIq ||
+      null;
+    if (!candidate) return null;
+    const adapter = this.registry.get(candidate.brokerId);
+    return {
+      connected: Boolean(candidate.connected),
+      brokerName: adapter?.brokerName || candidate.brokerId,
+      accountType: candidate.connected
+        ? candidate.accountType ?? (candidate.environment === 'real' ? 'REAL' : 'PRACTICE')
+        : candidate.accountType === 'UNVERIFIED'
+          ? 'UNVERIFIED'
+          : null,
+      externalAccountId: candidate.externalAccountId ?? null,
+      balance: typeof candidate.balance === 'number' && Number.isFinite(candidate.balance) ? candidate.balance : null,
+      currency: candidate.currency ?? null,
+      realTradingEnabled: false,
+      status: candidate.status,
+    };
+  }
+
   async setAutoBrokerExecutionEnabled(
     userId: string,
     enabled: boolean,
@@ -1215,7 +1756,10 @@ export class BrokerConnectionManager {
     if (acct.brokerId === 'iq_option') {
       const iqType = (acct.accountType || '').trim().toUpperCase();
       if (iqType !== 'PRACTICE' && iqType !== 'REAL') {
-        throw new Error('IQ Option active account mode is UNVERIFIED; automatic execution is blocked until mode is verified.');
+        throw new Error('IQ Option active account mode is UNVERIFIED; automatic execution is blocked until a PRACTICE wallet is selected.');
+      }
+      if (iqType === 'REAL' || acct.environment === 'real') {
+        throw new Error('IQ Option REAL-money execution is unconditionally disabled. Select a PRACTICE wallet.');
       }
     }
     const adapter = this.registry.get(acct.brokerId);
@@ -1250,12 +1794,49 @@ export class BrokerConnectionManager {
     return { ...acct.riskLimits };
   }
 
-  async connectAccount(userId: string, accountId: string): Promise<ManagedBrokerAccountPublic> {
+  async getAuthoritativeIqAccountContext(userId: string): Promise<BrokerAccountContext | undefined> {
+    const store = await this.ensureHydrated(userId);
+    const authIqId = this.findAuthoritativeIqAccountId(store);
+    if (!authIqId) return undefined;
+    const acct = store.accounts.find((a) => a.id === authIqId && a.brokerId === 'iq_option');
+    if (!acct) return undefined;
+    const decryptedMeta = this.decryptCredentialsWithMeta(acct.encryptedCredentials);
+    const creds = decryptedMeta.credentials;
+    const hasEnv = Boolean((process.env.IQ_CONNECTOR_URL || '').trim());
+    if (!hasEnv && !creds.email?.trim() && !creds.apiSecret?.trim() && !creds.bridgeUrl?.trim() && !creds.bridgeToken?.trim()) {
+      return undefined;
+    }
+    return {
+      userId: acct.userId,
+      accountId: acct.id,
+      brokerId: acct.brokerId,
+      label: acct.label,
+      environment: acct.environment,
+      externalAccountId: acct.externalAccountId,
+      credentials: creds,
+    };
+  }
+
+  private getIqAdapterInstance(): IQOptionAdapter | null {
+    const adapter = this.registry.get('iq_option');
+    return adapter instanceof IQOptionAdapter ? adapter : null;
+  }
+
+  async connectAccount(
+    userId: string,
+    accountId: string,
+    options?: { route?: IqConnectFlowAttempt['route'] }
+  ): Promise<ManagedBrokerAccountPublic> {
+    const route: IqConnectFlowAttempt['route'] =
+      options?.route ?? 'POST /api/brokers/accounts/:accountId/connect';
     const opKey = `${userId}:${accountId}:connect`;
     const existing = this.inflightAccountOps.get(opKey);
-    if (existing) return existing;
+    if (existing) {
+      console.info('[BrokerConnectionManager] connect_inflight_coalesced', { route });
+      return existing;
+    }
 
-    const promise = this.connectAccountInternal(userId, accountId).finally(() => {
+    const promise = this.connectAccountInternal(userId, accountId, route).finally(() => {
       if (this.inflightAccountOps.get(opKey) === promise) {
         this.inflightAccountOps.delete(opKey);
       }
@@ -1264,10 +1845,27 @@ export class BrokerConnectionManager {
     return promise;
   }
 
-  private async connectAccountInternal(userId: string, accountId: string): Promise<ManagedBrokerAccountPublic> {
+  private async connectAccountInternal(
+    userId: string,
+    accountId: string,
+    route: IqConnectFlowAttempt['route']
+  ): Promise<ManagedBrokerAccountPublic> {
+    const iqAdapter = this.getIqAdapterInstance();
     const store = await this.ensureHydrated(userId);
     const acct = store.accounts.find((a) => a.id === accountId);
     if (!acct) {
+      console.warn('[BrokerConnectionManager] connect_early_return', {
+        route,
+        earlyReturnReason: 'account_not_found',
+        knownAccountCount: store.accounts.length,
+      });
+      iqAdapter?.recordConnectEarlyReturn(
+        route,
+        'account_not_found',
+        404,
+        'Broker account not found.',
+        'account_lookup'
+      );
       throw new BrokerConnectionError('Broker account not found.', {
         statusCode: 404,
         connectionStatus: 'NOT CONFIGURED',
@@ -1275,24 +1873,114 @@ export class BrokerConnectionManager {
     }
     const adapter = this.registry.get(acct.brokerId);
     if (!adapter) {
+      console.warn('[BrokerConnectionManager] connect_early_return', {
+        route,
+        brokerId: acct.brokerId,
+        earlyReturnReason: 'adapter_missing',
+      });
+      if (acct.brokerId === 'iq_option') {
+        iqAdapter?.recordConnectEarlyReturn(
+          route,
+          'adapter_missing',
+          400,
+          `Broker adapter missing: ${acct.brokerId}`,
+          'adapter_selected'
+        );
+      }
       throw new BrokerConnectionError(`Broker adapter missing: ${acct.brokerId}`, {
         statusCode: 400,
         connectionStatus: 'NOT CONFIGURED',
       });
     }
 
-    const ctx = this.toContext(acct);
+    let iqFlowAttemptId: number | undefined;
+    const decryptedMeta = this.decryptCredentialsWithMeta(acct.encryptedCredentials);
+    const ctx: BrokerAccountContext = {
+      userId: acct.userId,
+      accountId: acct.id,
+      brokerId: acct.brokerId,
+      label: acct.label,
+      environment: acct.environment,
+      externalAccountId: acct.externalAccountId,
+      credentials: decryptedMeta.credentials,
+    };
     const now = new Date().toISOString();
+    if (acct.brokerId === 'iq_option') {
+      if (iqAdapter) {
+        iqFlowAttemptId = iqAdapter.beginConnectFlowAttempt(route);
+        iqAdapter.updateConnectFlowAttempt(iqFlowAttemptId, {
+          stage: 'adapter_selected',
+          adapterSelected: 'iq_option',
+        });
+      }
+      console.info('[BrokerConnectionManager] connect_adapter_selected', {
+        attemptId: iqFlowAttemptId ?? null,
+        route,
+        brokerId: acct.brokerId,
+        credentialSource: acct.credentialSource,
+        hasVaultPayload: Boolean(acct.encryptedCredentials),
+        vaultDecryptFailed: decryptedMeta.decryptFailed,
+        hasEmail: Boolean((decryptedMeta.credentials.email || '').trim()),
+        hasPassword: Boolean((decryptedMeta.credentials.apiSecret || '').trim()),
+        hasVaultBridgeUrl: Boolean((decryptedMeta.credentials.bridgeUrl || '').trim()),
+        hasEnvConnectorUrl: this.hasEnvFallback('iq_option'),
+      });
+      if (decryptedMeta.decryptFailed) {
+        console.warn('[BrokerConnectionManager] vault_decrypt_failed', {
+          attemptId: iqFlowAttemptId ?? null,
+          brokerId: acct.brokerId,
+          note: 'Stored encrypted broker credentials could not be decrypted with the active vault key; falling back to connector env credentials if configured.',
+        });
+      }
+    }
     try {
-      const res = await adapter.connect(ctx);
+      const res =
+        adapter instanceof IQOptionAdapter
+          ? await adapter.connect(ctx, {
+              flowAttemptId: iqFlowAttemptId,
+              route,
+              selectedWalletId: acct.preferredMode === 'PRACTICE' ? (acct.preferredBalanceId ?? null) : null,
+              selectedMode: acct.preferredMode === 'PRACTICE' && acct.preferredBalanceId ? 'PRACTICE' : null,
+            })
+          : await adapter.connect(ctx);
+      const prevType = (acct.accountType || '').trim().toUpperCase() || null;
+      const prevExternalId = acct.externalAccountId || null;
       const validBalance = toFiniteBalance(res.balance);
       const validEquity = toFiniteBalance(res.equity) ?? validBalance;
       const iqNormalizedType = (res.accountType || '').trim().toUpperCase();
+      const iqDynamicId =
+        typeof res.externalAccountId === 'string' && res.externalAccountId.trim()
+          ? res.externalAccountId.trim()
+          : null;
       const iqVerified =
-        acct.brokerId !== 'iq_option' || (res.connected && (iqNormalizedType === 'REAL' || iqNormalizedType === 'PRACTICE'));
+        acct.brokerId !== 'iq_option' ||
+        (res.connected &&
+          (iqNormalizedType === 'REAL' || iqNormalizedType === 'PRACTICE') &&
+          iqDynamicId !== null);
       const effectiveConnected = Boolean(res.connected && iqVerified);
 
-      const iqUnverifiedSession = acct.brokerId === 'iq_option' && !effectiveConnected && iqNormalizedType === 'UNVERIFIED';
+      const iqUnverifiedSession =
+        acct.brokerId === 'iq_option' &&
+        !effectiveConnected &&
+        (iqNormalizedType === 'UNVERIFIED' || (res.connected && iqDynamicId === null));
+
+      const nextAccountType =
+        acct.brokerId === 'iq_option'
+          ? effectiveConnected
+            ? iqNormalizedType
+            : iqUnverifiedSession
+              ? 'UNVERIFIED'
+              : null
+          : res.accountType;
+      const nextExternalId =
+        acct.brokerId === 'iq_option'
+          ? effectiveConnected
+            ? iqDynamicId
+            : null
+          : (res.externalAccountId ?? acct.externalAccountId);
+      const accountSwitched =
+        acct.brokerId === 'iq_option' &&
+        (prevType !== nextAccountType || prevExternalId !== nextExternalId);
 
       acct.connected = effectiveConnected;
       acct.status = effectiveConnected
@@ -1300,40 +1988,70 @@ export class BrokerConnectionManager {
         : iqUnverifiedSession
           ? 'MODE UNVERIFIED'
           : 'AUTHENTICATION FAILED';
+      acct.accountType = nextAccountType;
       if (acct.brokerId === 'iq_option') {
-        acct.accountType = effectiveConnected
-          ? iqNormalizedType
-          : iqUnverifiedSession
-            ? 'UNVERIFIED'
-            : null;
         acct.environment = effectiveConnected && iqNormalizedType === 'REAL' ? 'real' : 'demo';
-      } else {
-        acct.accountType = res.accountType;
+        if (effectiveConnected || iqUnverifiedSession) {
+          acct.autoReconnectEnabled = true;
+          this.autoReconnectState.delete(`${userId}:${acct.id}`);
+        } else {
+          acct.autoReconnectEnabled = false;
+        }
+        const resWallets = 'availableWallets' in res ? res.availableWallets : undefined;
+        const resWalletSelectionRequired =
+          'walletSelectionRequired' in res ? Boolean(res.walletSelectionRequired) : false;
+        if (resWallets !== undefined || 'walletSelectionRequired' in res) {
+          this.latestIqWallets.set(`${userId}:${acct.id}`, {
+            availableWallets: normalizeAvailableWallets(resWallets),
+            walletSelectionRequired: resWalletSelectionRequired,
+          });
+        }
       }
-      acct.balance = effectiveConnected ? (validBalance ?? acct.balance) : null;
-      acct.equity = effectiveConnected ? (validEquity ?? acct.equity ?? acct.balance) : null;
+      acct.externalAccountId = nextExternalId;
+      if (!effectiveConnected) {
+        acct.balance = null;
+        acct.equity = null;
+      } else if (accountSwitched) {
+        // Strictly invalidate previous account's balance when switching accounts on reconnect
+        acct.balance = validBalance;
+        acct.equity = validEquity;
+      } else {
+        acct.balance = validBalance ?? acct.balance;
+        acct.equity = validEquity ?? acct.equity ?? acct.balance;
+      }
       acct.currency = res.currency || acct.currency;
-      acct.externalAccountId = res.externalAccountId ?? acct.externalAccountId;
       acct.lastError = effectiveConnected
         ? null
-        : res.message || 'IQ Option active account mode could not be verified (UNVERIFIED).';
+        : res.message ||
+          'Wallet selection required — IQ Option session authenticated; select your PRACTICE wallet to continue.';
       acct.lastCheckedAt = now;
       acct.lastSyncedAt = effectiveConnected ? now : acct.lastSyncedAt;
       acct.updatedAt = now;
+      if (!effectiveConnected && store.activeAccountId === acct.id) {
+        store.autoExecuteBrokerDemo = false;
+      }
       this.saveStore(userId, store, false);
       await this.persistStoreToSupabase(userId, store);
 
       let statusSnap: BrokerStatusSnapshot;
-      if (acct.brokerId === 'iq_option' && effectiveConnected) {
+      const iqConnectWallets =
+        'availableWallets' in res ? normalizeAvailableWallets(res.availableWallets) : [];
+      const iqConnectWalletSelectionRequired =
+        'walletSelectionRequired' in res ? Boolean(res.walletSelectionRequired) : false;
+      if (acct.brokerId === 'iq_option' && (effectiveConnected || iqUnverifiedSession)) {
         const caps = await adapter.getCapabilities(this.toContext(acct));
         statusSnap = {
           ...caps,
-          connected: true,
-          executionEnabled: true,
-          accountType: res.accountType,
+          connected: effectiveConnected,
+          executionEnabled: effectiveConnected && iqNormalizedType === 'PRACTICE',
+          accountType: nextAccountType,
+          externalAccountId: nextExternalId,
+          accountVerified: effectiveConnected,
           balance: acct.balance,
           equity: acct.equity,
           currency: res.currency || acct.currency,
+          availableWallets: iqConnectWallets,
+          walletSelectionRequired: iqConnectWalletSelectionRequired,
           connectorUrlConfigured: true,
           lastCheckedAt: now,
           message: res.message,
@@ -1350,11 +2068,14 @@ export class BrokerConnectionManager {
             latencyMs: null,
             targetHost: null,
             warnings: [],
-            lastConnectorError: null,
+            lastConnectorError: effectiveConnected ? null : res.message,
+            availableWallets: iqConnectWallets,
+            walletSelectionRequired: iqConnectWalletSelectionRequired,
+            connectionFlow: iqAdapter?.getConnectionFlowSummary(),
           },
         };
       } else {
-        statusSnap = await adapter.getStatus(this.toContext(acct));
+        statusSnap = await adapter.getStatus(this.toContext(acct), { forceRefresh: true });
       }
       void this.syncBrokerSummaryToSupabase(acct, statusSnap);
       const publicAccount = await this.toPublicAccount(acct, statusSnap.diagnostics, statusSnap);
@@ -1363,11 +2084,22 @@ export class BrokerConnectionManager {
         publicAccount.isAuthoritative = acct.id === authIqId;
         publicAccount.isStaleDuplicate = acct.id !== authIqId && !acct.connected;
       }
+      if (acct.brokerId === 'iq_option') {
+        console.info('[BrokerConnectionManager] connect_result', {
+          attemptId: iqFlowAttemptId ?? null,
+          brokerId: acct.brokerId,
+          connected: effectiveConnected,
+          status: acct.status,
+          accountType: acct.accountType,
+          unverified: iqUnverifiedSession,
+          walletSelectionRequired: iqConnectWalletSelectionRequired,
+        });
+      }
       if (!effectiveConnected) {
         throw new BrokerConnectionError(
           res.message ||
             (iqUnverifiedSession
-              ? 'IQ Option session authenticated, but active account mode could not be verified (UNVERIFIED); live orders are blocked.'
+              ? 'Wallet selection required — IQ Option session authenticated; select your PRACTICE wallet to continue.'
               : 'Broker authentication failed.'),
           {
             statusCode: iqUnverifiedSession ? 409 : 401,
@@ -1376,12 +2108,22 @@ export class BrokerConnectionManager {
           }
         );
       }
+      if (acct.brokerId === 'iq_option' && effectiveConnected) {
+        await this.warmIqAccountCatalogue(acct);
+      }
       return publicAccount;
     } catch (err) {
       if (err instanceof BrokerConnectionError) {
         throw err;
       }
       const msg = err instanceof Error ? err.message : 'Connection failed.';
+      if (acct.brokerId === 'iq_option') {
+        console.warn('[BrokerConnectionManager] connect_error', {
+          attemptId: iqFlowAttemptId ?? null,
+          brokerId: acct.brokerId,
+          error: sanitizeIqDiagnosticMessage(msg),
+        });
+      }
       const lower = msg.toLowerCase();
       const hasBridge = this.hasEnvFallback(acct.brokerId) || Boolean((ctx.credentials.bridgeUrl || '').trim());
       const isNotConfigured =
@@ -1391,8 +2133,17 @@ export class BrokerConnectionManager {
         lower.includes('connector_url') ||
         lower.includes('mt5_bridge_url') ||
         lower.includes('iq_connector_url');
+      const tagged = err as Error & { status?: number; isRateLimited?: boolean };
+      const isRateLimited =
+        !isNotConfigured &&
+        (Boolean(tagged?.isRateLimited) ||
+          tagged?.status === 429 ||
+          lower.includes('http 429') ||
+          lower.includes('rate-limited') ||
+          lower.includes('rate limited'));
       const isGatewayOffline =
         !isNotConfigured &&
+        !isRateLimited &&
         (lower.includes('unreachable') ||
           lower.includes('offline') ||
           lower.includes('econnrefused') ||
@@ -1409,15 +2160,17 @@ export class BrokerConnectionManager {
 
       const connectionStatus: BrokerConnectionState = isNotConfigured
         ? 'NOT CONFIGURED'
-        : isGatewayOffline
-          ? 'GATEWAY OFFLINE'
-          : 'AUTHENTICATION FAILED';
-      const statusCode = isNotConfigured ? 422 : isGatewayOffline ? 424 : 401;
+        : isRateLimited
+          ? 'GATEWAY RATE LIMITED'
+          : isGatewayOffline
+            ? 'GATEWAY OFFLINE'
+            : 'AUTHENTICATION FAILED';
+      const statusCode = isNotConfigured ? 422 : isRateLimited ? 429 : isGatewayOffline ? 424 : 401;
 
-      // Do not overwrite an already-healthy IQ Option session on a transient timeout/busy error
       const isTransientTimeout =
         acct.brokerId === 'iq_option' &&
         acct.connected &&
+        !isRateLimited &&
         isGatewayOffline &&
         (lower.includes('timeout') || lower.includes('timed out') || lower.includes('busy') || lower.includes('aborted'));
 
@@ -1428,11 +2181,20 @@ export class BrokerConnectionManager {
       } else {
         acct.connected = false;
         acct.status = connectionStatus;
+        if (isRateLimited && acct.brokerId === 'iq_option') {
+          acct.accountType = null;
+        }
+        if (acct.brokerId === 'iq_option' && connectionStatus === 'AUTHENTICATION FAILED') {
+          acct.autoReconnectEnabled = false;
+        }
         acct.balance = null;
         acct.equity = null;
         acct.lastError = msg;
         acct.lastCheckedAt = now;
         acct.updatedAt = now;
+        if (store.activeAccountId === acct.id) {
+          store.autoExecuteBrokerDemo = false;
+        }
       }
       this.saveStore(userId, store, false);
       await this.persistStoreToSupabase(userId, store);
@@ -1441,6 +2203,91 @@ export class BrokerConnectionManager {
         statusCode,
         connectionStatus: isTransientTimeout ? 'CONNECTED' : connectionStatus,
         account: publicAccount,
+      });
+    }
+  }
+
+  async selectIqWallet(
+    userId: string,
+    accountId: string,
+    input: { balanceId: string; mode?: 'PRACTICE' | 'REAL' }
+  ): Promise<ManagedBrokerAccountPublic> {
+    const store = await this.ensureHydrated(userId);
+    const acct = store.accounts.find((a) => a.id === accountId);
+    if (!acct) {
+      throw new BrokerConnectionError('Broker account not found.', {
+        statusCode: 404,
+        connectionStatus: 'NOT CONFIGURED',
+      });
+    }
+    if (acct.brokerId !== 'iq_option') {
+      throw new BrokerConnectionError('Explicit wallet selection is only supported for IQ Option accounts.', {
+        statusCode: 400,
+        connectionStatus: acct.status,
+      });
+    }
+    if (input.mode === 'REAL') {
+      throw new BrokerConnectionError(
+        'Real-money wallet selection and trading are disabled unconditionally. Select a PRACTICE wallet.',
+        {
+          statusCode: 403,
+          connectionStatus: acct.status,
+          account: await this.toPublicAccount(acct),
+        }
+      );
+    }
+    const iqAdapter = this.getIqAdapterInstance();
+    if (!iqAdapter) {
+      throw new BrokerConnectionError('IQ Option adapter missing.', {
+        statusCode: 400,
+        connectionStatus: 'NOT CONFIGURED',
+      });
+    }
+    try {
+      const ctx = this.toContext(acct);
+      const res = await iqAdapter.selectWallet(ctx, { balanceId: input.balanceId, mode: 'PRACTICE' });
+      const now = new Date().toISOString();
+      const walletKey = `${userId}:${acct.id}`;
+      this.autoReconnectState.delete(walletKey);
+      this.latestIqWallets.set(walletKey, {
+        availableWallets: res.availableWallets,
+        walletSelectionRequired: false,
+      });
+
+      acct.connected = true;
+      acct.status = 'CONNECTED';
+      acct.accountType = 'PRACTICE';
+      acct.environment = 'demo';
+      acct.externalAccountId = res.externalAccountId;
+      acct.preferredBalanceId = res.externalAccountId;
+      acct.preferredMode = 'PRACTICE';
+      acct.autoReconnectEnabled = true;
+      acct.balance = toFiniteBalance(res.balance);
+      acct.equity = toFiniteBalance(res.equity) ?? acct.balance;
+      acct.currency = res.currency || acct.currency;
+      acct.lastError = null;
+      acct.lastCheckedAt = now;
+      acct.lastSyncedAt = now;
+      acct.updatedAt = now;
+
+      this.saveStore(userId, store, false);
+      await this.persistStoreToSupabase(userId, store);
+      const statusSnap = await iqAdapter.getStatus(this.toContext(acct), { forceRefresh: false });
+      void this.syncBrokerSummaryToSupabase(acct, statusSnap);
+      await this.warmIqAccountCatalogue(acct);
+      const pub = await this.toPublicAccount(acct, statusSnap.diagnostics, statusSnap);
+      const authIqId = this.findAuthoritativeIqAccountId(store);
+      pub.isAuthoritative = acct.id === authIqId;
+      pub.isStaleDuplicate = acct.id !== authIqId && !acct.connected;
+      return pub;
+    } catch (err) {
+      if (err instanceof BrokerConnectionError) throw err;
+      const tagged = err as Error & { status?: number };
+      const msg = err instanceof Error ? err.message : 'Unable to select IQ Option PRACTICE wallet.';
+      throw new BrokerConnectionError(msg, {
+        statusCode: tagged?.status || 409,
+        connectionStatus: acct.status,
+        account: await this.toPublicAccount(acct),
       });
     }
   }
@@ -1467,7 +2314,14 @@ export class BrokerConnectionManager {
     acct.equity = null;
     if (acct.brokerId === 'iq_option') {
       acct.accountType = null;
+      acct.externalAccountId = null;
       acct.environment = 'demo';
+      acct.autoReconnectEnabled = false;
+      acct.preferredBalanceId = null;
+      acct.preferredMode = null;
+      const walletKey = `${userId}:${acct.id}`;
+      this.autoReconnectState.delete(walletKey);
+      this.latestIqWallets.delete(walletKey);
     }
     const hasBridge = this.hasEnvFallback(acct.brokerId) || Boolean((this.decryptCredentials(acct.encryptedCredentials).bridgeUrl || '').trim());
     acct.status = !hasBridge ? 'NOT CONFIGURED' : 'GATEWAY OFFLINE';
@@ -1503,58 +2357,25 @@ export class BrokerConnectionManager {
     const adapter = this.registry.get(acct.brokerId);
     if (!adapter) throw new Error('Broker adapter not installed.');
 
-    const snap = await adapter.getStatus(this.toContext(acct));
+    const snap = await adapter.getStatus(this.toContext(acct), { forceRefresh: true });
     const now = new Date().toISOString();
-    const errLower = (snap.diagnostics?.lastConnectorError || snap.message || '').toLowerCase();
-    const recentSyncAgeMs = acct.lastSyncedAt ? Date.now() - new Date(acct.lastSyncedAt).getTime() : Infinity;
 
-    // A temporary timeout must NOT overwrite a healthy authenticated IQ Option session
-    const isTransientUnreachableOnHealthy =
-      acct.brokerId === 'iq_option' &&
-      acct.connected &&
-      !snap.connected &&
-      !snap.diagnostics?.reachable &&
-      recentSyncAgeMs < 90_000 &&
-      (errLower.includes('timeout') || errLower.includes('timed out') || errLower.includes('aborted') || errLower.includes('busy') || errLower.includes('http 50'));
-
-    if (isTransientUnreachableOnHealthy) {
-      acct.lastCheckedAt = now;
-      acct.lastError = `Temporary connector timeout (${snap.diagnostics?.lastConnectorError || 'delayed response'}); healthy session preserved.`;
-      acct.updatedAt = now;
+    if (acct.brokerId === 'iq_option') {
+      this.applyIqStatusSnapshotToAccount(store, acct, snap, now);
     } else {
-      if (acct.brokerId === 'iq_option') {
-        const snapType = (snap.accountType || '').trim().toUpperCase();
-        const verifiedIq = snap.connected && (snapType === 'REAL' || snapType === 'PRACTICE');
-        acct.connected = verifiedIq;
-        acct.status = verifiedIq
-          ? 'CONNECTED'
-          : !snap.connectorConfigured
-            ? 'NOT CONFIGURED'
-            : !snap.diagnostics?.reachable
-              ? 'GATEWAY OFFLINE'
-              : snapType === 'UNVERIFIED'
-                ? 'MODE UNVERIFIED'
-                : snap.diagnostics?.lastConnectorError
-                  ? 'AUTHENTICATION FAILED'
-                  : 'GATEWAY ONLINE';
-        acct.accountType = verifiedIq ? snapType : snapType === 'UNVERIFIED' ? 'UNVERIFIED' : null;
-        acct.environment = verifiedIq && snapType === 'REAL' ? 'real' : 'demo';
-      } else {
-        acct.connected = snap.connected;
-        acct.status = snap.connected
-          ? 'CONNECTED'
-          : !snap.connectorConfigured
-            ? 'NOT CONFIGURED'
-            : !snap.diagnostics?.reachable
-              ? 'GATEWAY OFFLINE'
-              : snap.diagnostics?.lastConnectorError
-                ? 'AUTHENTICATION FAILED'
-                : 'GATEWAY ONLINE';
-        acct.accountType = snap.connected ? (snap.accountType ?? acct.accountType) : null;
-      }
+      acct.connected = snap.connected;
+      acct.status = snap.connected
+        ? 'CONNECTED'
+        : !snap.connectorConfigured
+          ? 'NOT CONFIGURED'
+          : !snap.diagnostics?.reachable
+            ? 'GATEWAY OFFLINE'
+            : snap.diagnostics?.lastConnectorError
+              ? 'AUTHENTICATION FAILED'
+              : 'GATEWAY ONLINE';
+      acct.accountType = snap.connected ? (snap.accountType ?? acct.accountType) : null;
       const nextBalance = toFiniteBalance(snap.balance);
       const nextEquity = toFiniteBalance(snap.equity) ?? nextBalance;
-      // Preserve last valid balance if connected session had a temporary balance-read timeout
       acct.balance = acct.connected ? (nextBalance ?? acct.balance) : null;
       acct.equity = acct.connected ? (nextEquity ?? acct.equity ?? acct.balance) : null;
       acct.currency = snap.currency ?? acct.currency;
@@ -1640,13 +2461,378 @@ export class BrokerConnectionManager {
     return adapter.getPositions(this.toContext(acct));
   }
 
+  private isRecoverableIqAssetsSessionError(err: unknown): boolean {
+    const tagged = err as {
+      status?: number;
+      isRateLimited?: boolean;
+      isGatewayColdStart?: boolean;
+      isConnectorBusy?: boolean;
+    };
+    if (
+      err instanceof IqConnectorRateLimitError ||
+      tagged?.isRateLimited ||
+      tagged?.status === 429 ||
+      tagged?.isConnectorBusy ||
+      tagged?.status === 504
+    ) {
+      return false;
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/busy with an upstream broker operation|busy retrieving the market catalogue|connector is busy|timed out|timeout/i.test(msg)) {
+      return false;
+    }
+    const status = typeof tagged?.status === 'number' ? tagged.status : null;
+    if (status === 400 || status === 401 || status === 409 || status === 502) {
+      return true;
+    }
+    if (tagged?.isGatewayColdStart) {
+      return true;
+    }
+    if (status === 503) {
+      // Only treat WS-disconnected 503 as recoverable session loss, NEVER busy-lock 503.
+      return /websocket disconnected|not authenticated|not verified/i.test(msg);
+    }
+    return /400|401|409|email and password|not authenticated|not verified|disconnected|cold start|websocket/i.test(
+      msg
+    );
+  }
+
   async getAccountAssets(userId: string, accountId: string) {
-    const store = await this.ensureHydrated(userId);
+    let store = await this.ensureHydrated(userId);
     const acct = store.accounts.find((a) => a.id === accountId);
     if (!acct) throw new Error('Broker account not found.');
     const adapter = this.registry.get(acct.brokerId);
     if (!adapter) throw new Error('Broker adapter not installed.');
-    return adapter.getAssets(this.toContext(acct));
+    try {
+      return await adapter.getAssets(this.toContext(acct));
+    } catch (err) {
+      if (acct.brokerId === 'iq_option' && this.isRecoverableIqAssetsSessionError(err)) {
+        await this.reconcileIqAccountFromConnector(userId, { forceRefresh: true }).catch(() => undefined);
+        store = await this.ensureHydrated(userId);
+        const refreshed = store.accounts.find((a) => a.id === accountId);
+        if (refreshed?.connected) {
+          return adapter.getAssets(this.toContext(refreshed));
+        }
+      }
+      throw err;
+    }
+  }
+
+  private async warmIqAccountCatalogue(acct: StoredAccountInternal): Promise<void> {
+    if (acct.brokerId !== 'iq_option' || !acct.connected) return;
+    const iqAdapter = this.getIqAdapterInstance();
+    if (!iqAdapter) return;
+    try {
+      await iqAdapter.getAssets(this.toContext(acct), {
+        forceRefresh: true,
+        skipCacheWrite: false,
+        purpose: 'interactive',
+      });
+    } catch {
+      // Non-fatal: authentication and wallet selection must remain intact even if /assets has a temporary hiccup;
+      // getUnifiedMarketCatalogue will surface or recover cleanly when Markets loads or refreshes.
+    }
+  }
+
+  async getUnifiedMarketCatalogue(userId: string): Promise<UnifiedMarketsCatalogueResponse> {
+    const uid = this.normalizeUserId(userId);
+    const existing = this.inflightUnifiedCatalogue.get(uid);
+    if (existing) {
+      return existing;
+    }
+    const promise = this.runUnifiedMarketCatalogue(uid).finally(() => {
+      if (this.inflightUnifiedCatalogue.get(uid) === promise) {
+        this.inflightUnifiedCatalogue.delete(uid);
+      }
+    });
+    this.inflightUnifiedCatalogue.set(uid, promise);
+    return promise;
+  }
+
+  private async runUnifiedMarketCatalogue(userId: string): Promise<UnifiedMarketsCatalogueResponse> {
+    let store = await this.ensureHydrated(userId);
+    const hasDisconnectedIqAccount =
+      store.accounts.some((a) => a.brokerId === 'iq_option') &&
+      !store.accounts.some((a) => a.brokerId === 'iq_option' && a.connected);
+    if (hasDisconnectedIqAccount) {
+      await this.reconcileIqAccountFromConnector(userId, { forceRefresh: false }).catch(() => undefined);
+      store = await this.ensureHydrated(userId);
+    }
+    const authIqId = this.findAuthoritativeIqAccountId(store);
+
+    // Pick the primary/connected account per brokerId (prefer authoritative / connected account)
+    const primaryByBroker = new Map<BrokerId, StoredAccountInternal>();
+    for (const brokerId of ['iq_option', 'mt5'] as BrokerId[]) {
+      const candidates = store.accounts.filter((a) => a.brokerId === brokerId);
+      if (candidates.length === 0) continue;
+      const connectedMatch =
+        brokerId === 'iq_option'
+          ? candidates.find((a) => a.id === authIqId && a.connected) ||
+            candidates.find((a) => a.connected) ||
+            candidates.find((a) => a.id === authIqId) ||
+            candidates[0]
+          : candidates.find((a) => a.connected) || candidates[0];
+      primaryByBroker.set(brokerId, connectedMatch);
+    }
+
+    const brokers: UnifiedBrokerCatalogueSummary[] = [];
+    const instruments: UnifiedMarketInstrument[] = [];
+
+    const tasks = (['iq_option', 'mt5'] as BrokerId[]).map(async (brokerId) => {
+      const adapter = this.registry.get(brokerId);
+      const acct = primaryByBroker.get(brokerId) || null;
+      const supportedOrderTypes: BrokerOrderType[] =
+        brokerId === 'iq_option' ? ['BINARY_FIXED_EXPIRY'] : ['MARKET', 'LIMIT'];
+      const brokerName = adapter?.brokerName || (brokerId === 'iq_option' ? 'IQ Option' : 'MetaTrader 5');
+
+      if (!adapter || !acct) {
+        return {
+          summary: {
+            brokerId,
+            brokerName,
+            accountId: null,
+            accountLabel: null,
+            connected: false,
+            environment: null,
+            accountType: null,
+            orderExecutionSupported: false,
+            supportedOrderTypes,
+            count: 0,
+            openCount: 0,
+            closedCount: 0,
+            categories: [],
+            source: 'NO_ACCOUNT_CONFIGURED',
+            error: null,
+          } satisfies UnifiedBrokerCatalogueSummary,
+          items: [] as UnifiedMarketInstrument[],
+        };
+      }
+
+      const ctx = this.toContext(acct);
+      const caps = await adapter.getCapabilities(ctx);
+      if (!acct.connected) {
+        return {
+          summary: {
+            brokerId,
+            brokerName: adapter.brokerName,
+            accountId: acct.id,
+            accountLabel: acct.label,
+            connected: false,
+            environment: acct.environment,
+            accountType: acct.accountType,
+            orderExecutionSupported: false,
+            supportedOrderTypes,
+            count: 0,
+            openCount: 0,
+            closedCount: 0,
+            categories: [],
+            source: 'DISCONNECTED',
+            error: acct.lastError || `${adapter.brokerName} account is disconnected.`,
+          } satisfies UnifiedBrokerCatalogueSummary,
+          items: [] as UnifiedMarketInstrument[],
+        };
+      }
+
+      let activeAcct = acct;
+      let activeCtx = ctx;
+      try {
+        const fetchAssetsWithSafeRetry = async (): Promise<{ assets: BrokerAssetInfo[]; count: number; source: string }> => {
+          if (adapter instanceof IQOptionAdapter) {
+            return await adapter.getAssets(activeCtx, { purpose: 'interactive' });
+          }
+          let lastErr: unknown = null;
+          for (let attempt = 0; attempt < 2; attempt++) {
+            try {
+              return await adapter.getAssets(activeCtx);
+            } catch (err) {
+              lastErr = err;
+              const msg = err instanceof Error ? err.message : String(err);
+              const tagged = err as { nonRetryable?: boolean; status?: number; isConnectorBusy?: boolean };
+              const isRateLimit = err instanceof IqConnectorRateLimitError || tagged?.status === 429;
+              const isBusy =
+                Boolean(tagged?.isConnectorBusy) ||
+                /busy with an upstream broker operation|busy retrieving the market catalogue|connector is busy/i.test(msg);
+              const isTransient =
+                /timeout|timed out|502|504|temporarily|econnreset|fetch failed/i.test(msg);
+              if (attempt === 0 && !isRateLimit && !isBusy && isTransient && !tagged?.nonRetryable) {
+                await new Promise((r) => setTimeout(r, 300));
+                continue;
+              }
+              throw err;
+            }
+          }
+          throw lastErr;
+        };
+
+        let res: { assets: BrokerAssetInfo[]; count: number; source: string };
+        try {
+          res = await fetchAssetsWithSafeRetry();
+        } catch (firstErr) {
+          if (brokerId === 'iq_option' && this.isRecoverableIqAssetsSessionError(firstErr)) {
+            await this.reconcileIqAccountFromConnector(userId, { forceRefresh: true }).catch(() => undefined);
+            const refreshedStore = await this.ensureHydrated(userId);
+            const refreshedAcct = refreshedStore.accounts.find((a) => a.id === activeAcct.id) || activeAcct;
+            activeAcct = refreshedAcct;
+            activeCtx = this.toContext(refreshedAcct);
+            if (!refreshedAcct.connected) {
+              return {
+                summary: {
+                  brokerId,
+                  brokerName: adapter.brokerName,
+                  accountId: refreshedAcct.id,
+                  accountLabel: refreshedAcct.label,
+                  connected: false,
+                  environment: refreshedAcct.environment,
+                  accountType: refreshedAcct.accountType,
+                  orderExecutionSupported: false,
+                  supportedOrderTypes,
+                  count: 0,
+                  openCount: 0,
+                  closedCount: 0,
+                  categories: [],
+                  source: 'DISCONNECTED',
+                  error: refreshedAcct.lastError || `${adapter.brokerName} account is disconnected.`,
+                } satisfies UnifiedBrokerCatalogueSummary,
+                items: [] as UnifiedMarketInstrument[],
+              };
+            }
+            if (adapter instanceof IQOptionAdapter) {
+              res = await adapter.getAssets(activeCtx, { forceRefresh: true, purpose: 'interactive' });
+            } else {
+              res = await adapter.getAssets(activeCtx);
+            }
+          } else {
+            throw firstErr;
+          }
+        }
+        const merged = new Map<string, UnifiedMarketInstrument>();
+        const categorySet = new Set<string>();
+
+        for (const raw of res.assets || []) {
+          const symbol = String(raw.symbol || '').trim().toUpperCase().replace(/\//g, '');
+          if (!symbol) continue;
+          const cat = String(raw.category || (brokerId === 'iq_option' ? 'binary' : 'MT5')).trim();
+          const catNorm = brokerId === 'iq_option' ? cat.toLowerCase() : cat;
+          categorySet.add(catNorm);
+
+          const rawStatus = String(raw.status || (raw.open ? 'OPEN' : 'CLOSED')).toUpperCase();
+          const status: BrokerInstrumentStatus =
+            rawStatus === 'CLOSE_ONLY' || rawStatus === 'SUSPENDED' || rawStatus === 'CLOSED' || rawStatus === 'OPEN' || rawStatus === 'UNAVAILABLE'
+              ? (rawStatus as BrokerInstrumentStatus)
+              : raw.open
+                ? 'OPEN'
+                : 'CLOSED';
+          const isOpen = typeof raw.open === 'boolean' ? raw.open : status === 'OPEN';
+
+          const assetClass: BrokerAssetClass = raw.assetClass || 'FOREX';
+          const digits =
+            typeof raw.digits === 'number' && Number.isFinite(raw.digits)
+              ? raw.digits
+              : typeof raw.decimals === 'number' && Number.isFinite(raw.decimals)
+                ? raw.decimals
+                : symbol.includes('JPY')
+                  ? 3
+                  : assetClass === 'CRYPTO' || assetClass === 'COMMODITY' || assetClass === 'CFD' || assetClass === 'STOCKS'
+                    ? 2
+                    : 5;
+
+          const existing = merged.get(symbol);
+          if (!existing) {
+            merged.set(symbol, {
+              id: `${brokerId}:${symbol}`,
+              symbol,
+              brokerSymbol: raw.brokerSymbol || symbol,
+              name: raw.name || symbol,
+              category: catNorm,
+              categories: [catNorm],
+              assetClass,
+              open: isOpen,
+              status,
+              digits,
+              brokerId,
+              brokerName: adapter.brokerName,
+              accountId: activeAcct.id,
+              accountLabel: activeAcct.label,
+              environment: activeAcct.environment,
+              supportedOrderTypes: raw.supportedOrderTypes || supportedOrderTypes,
+              source: res.source,
+            });
+          } else {
+            if (!existing.categories.includes(catNorm)) {
+              existing.categories.push(catNorm);
+            }
+            if (isOpen && !existing.open) {
+              existing.open = true;
+              existing.status = 'OPEN';
+              existing.category = catNorm;
+            }
+          }
+        }
+
+        const deduped = Array.from(merged.values()).sort((a, b) => {
+          if (a.open !== b.open) return a.open ? -1 : 1;
+          return a.symbol.localeCompare(b.symbol);
+        });
+        const openCount = deduped.filter((i) => i.open).length;
+
+        return {
+          summary: {
+            brokerId,
+            brokerName: adapter.brokerName,
+            accountId: activeAcct.id,
+            accountLabel: activeAcct.label,
+            connected: true,
+            environment: activeAcct.environment,
+            accountType: activeAcct.accountType,
+            orderExecutionSupported:
+              brokerId === 'iq_option'
+                ? caps.demoOrderPlacementSupported && activeAcct.accountType === 'PRACTICE'
+                : caps.demoOrderPlacementSupported || caps.liveOrderPlacementSupported,
+            supportedOrderTypes,
+            count: deduped.length,
+            openCount,
+            closedCount: deduped.length - openCount,
+            categories: Array.from(categorySet).sort(),
+            source: res.source,
+            error: null,
+          } satisfies UnifiedBrokerCatalogueSummary,
+          items: deduped,
+        };
+      } catch (err) {
+        return {
+          summary: {
+            brokerId,
+            brokerName: adapter.brokerName,
+            accountId: activeAcct.id,
+            accountLabel: activeAcct.label,
+            connected: activeAcct.connected,
+            environment: activeAcct.environment,
+            accountType: activeAcct.accountType,
+            orderExecutionSupported: false,
+            supportedOrderTypes,
+            count: 0,
+            openCount: 0,
+            closedCount: 0,
+            categories: [],
+            source: 'CATALOGUE_ERROR',
+            error: err instanceof Error ? err.message : `Failed to load ${adapter.brokerName} instruments.`,
+          } satisfies UnifiedBrokerCatalogueSummary,
+          items: [] as UnifiedMarketInstrument[],
+        };
+      }
+    });
+
+    const settled = await Promise.all(tasks);
+    for (const part of settled) {
+      brokers.push(part.summary);
+      instruments.push(...part.items);
+    }
+
+    return {
+      brokers,
+      instruments,
+      fetchedAt: new Date().toISOString(),
+    };
   }
 
   async validateDemoOrder(
@@ -1722,13 +2908,22 @@ export class BrokerConnectionManager {
     if (acct.dailySimulatedLoss >= limits.maxDailyLoss) {
       return fail(`Daily loss limit ($${limits.maxDailyLoss}) reached on ${acct.label}.`, true);
     }
+    if (acct.brokerId === 'iq_option') {
+      const iqTypeBefore = (acct.accountType || '').trim().toUpperCase();
+      if (!acct.connected || iqTypeBefore === 'UNVERIFIED' || (iqTypeBefore !== 'PRACTICE' && iqTypeBefore !== 'REAL')) {
+        await this.reconcileIqAccountFromConnector(userId, { forceRefresh: true });
+      }
+    }
     if (!acct.connected) {
       return fail(`${acct.label} is not connected. Connect the ${acct.environment.toUpperCase()} session to run terminal validation.`, true);
     }
     if (acct.brokerId === 'iq_option') {
       const iqType = (acct.accountType || '').trim().toUpperCase();
       if (iqType !== 'PRACTICE' && iqType !== 'REAL') {
-        return fail('IQ Option active account mode is UNVERIFIED; live orders are blocked until mode is verified directly from IQ Option.', true);
+        return fail('Account Not Verified — Select your PRACTICE wallet from IQ Option to verify and place orders.', true);
+      }
+      if (iqType === 'REAL' || acct.environment === 'real') {
+        return fail('IQ Option REAL-money execution is unconditionally disabled. Select a verified PRACTICE wallet.', true);
       }
     }
 
@@ -1793,13 +2988,22 @@ export class BrokerConnectionManager {
     this.rollAccountDay(acct);
 
     // 1. Validate account connection (execution destination strictly follows the user's selected account & environment)
+    if (acct.brokerId === 'iq_option') {
+      const iqTypeBefore = (acct.accountType || '').trim().toUpperCase();
+      if (!acct.connected || iqTypeBefore === 'UNVERIFIED' || (iqTypeBefore !== 'PRACTICE' && iqTypeBefore !== 'REAL')) {
+        await this.reconcileIqAccountFromConnector(userId, { forceRefresh: true });
+      }
+    }
     if (!acct.connected) {
       throw new Error(`${acct.label} is not connected. Connect the ${acct.environment.toUpperCase()} session first.`);
     }
     if (acct.brokerId === 'iq_option') {
       const iqType = (acct.accountType || '').trim().toUpperCase();
       if (iqType !== 'PRACTICE' && iqType !== 'REAL') {
-        throw new Error('IQ Option active account mode is UNVERIFIED; live orders are blocked until mode is verified directly from IQ Option.');
+        throw new Error('Account Not Verified — Select your PRACTICE wallet from IQ Option to verify and place orders.');
+      }
+      if (iqType === 'REAL' || acct.environment === 'real') {
+        throw new Error('IQ Option REAL-money execution is unconditionally disabled. Select a verified PRACTICE wallet.');
       }
     }
 
@@ -1809,18 +3013,25 @@ export class BrokerConnectionManager {
     if (existingOrderId) {
       const existing = store.orders.find((o) => o.id === existingOrderId);
       if (existing) {
+        const isPendingRec = existing.status === 'PENDING_RECONCILIATION';
+        const isAccepted =
+          !isPendingRec &&
+          existing.status !== 'REJECTED' &&
+          existing.status !== 'CANCELLED';
         return {
           order: existing,
           duplicatePrevented: true,
           placement: {
-            accepted: true,
+            accepted: isAccepted,
             brokerOrderId: existing.brokerOrderId,
             status: existing.status === 'UNKNOWN' ? 'SUBMITTED' : existing.status,
             mappedSymbol: existing.mappedSymbol,
             filledPrice: existing.filledPrice,
             filledUnits: null,
             rawStatus: existing.status,
-            message: 'Duplicate order prevented via idempotency key; returning existing order record.',
+            message: isPendingRec
+              ? 'Duplicate order prevented while prior submission is pending reconciliation (no automatic retry).'
+              : 'Duplicate order prevented via idempotency key; returning existing order record.',
             submittedAt: existing.createdAt,
           },
         };
@@ -1835,6 +3046,109 @@ export class BrokerConnectionManager {
       );
     }
 
+    const adapter = this.registry.get(acct.brokerId);
+    if (!adapter) throw new Error('Broker adapter not installed.');
+    const ctx = this.toContext(acct);
+
+    const pendingOrders = store.orders.filter(
+      (o) =>
+        o.accountId === acct.id &&
+        o.symbol === input.symbol.toUpperCase() &&
+        o.direction === input.direction &&
+        o.status === 'PENDING_RECONCILIATION'
+    );
+    if (pendingOrders.length > 0) {
+      let storeDirty = false;
+      for (const pendingOrd of pendingOrders) {
+        const pendingAgeMs = Date.now() - new Date(pendingOrd.createdAt).getTime();
+        if (pendingAgeMs < 120_000) {
+          if (storeDirty) {
+            this.saveStore(userId, store, false);
+            await this.persistStoreToSupabase(userId, store);
+          }
+          throw new Error(
+            `Order submission blocked: a previous ${input.direction} order on ${input.symbol} was sent ${Math.round(pendingAgeMs / 1000)}s ago and is currently pending broker confirmation (ID: ${pendingOrd.idempotencyKey}). Acceptance is uncertain; duplicate submission is strictly prohibited.`
+          );
+        }
+        if (!adapter.reconcilePendingOrder) {
+          throw new Error(
+            `Order submission blocked: prior ${input.direction} order on ${input.symbol} remains pending broker confirmation (ID: ${pendingOrd.idempotencyKey}).`
+          );
+        }
+        const recResult = await adapter.reconcilePendingOrder(ctx, {
+          symbol: pendingOrd.symbol,
+          mappedSymbol: pendingOrd.mappedSymbol,
+          direction: pendingOrd.direction,
+          amount: pendingOrd.amount,
+          createdAt: pendingOrd.createdAt,
+          idempotencyKey: pendingOrd.idempotencyKey,
+        }).catch(() => null);
+
+        if (recResult === null) {
+          if (storeDirty) {
+            this.saveStore(userId, store, false);
+            await this.persistStoreToSupabase(userId, store);
+          }
+          throw new Error(
+            `Order submission blocked: unable to verify prior pending ${input.direction} order on ${input.symbol} with broker (ID: ${pendingOrd.idempotencyKey}). Retry reconciliation before submitting new orders.`
+          );
+        }
+
+        if (recResult.found) {
+          const prevPnl = pendingOrd.realizedPnl;
+          if (recResult.status !== 'PENDING_RECONCILIATION' && recResult.status !== 'REJECTED' && recResult.status !== 'CANCELLED') {
+            this.rollAccountDay(acct);
+            acct.dailyOrdersCount += 1;
+          }
+          const dupExisting = recResult.brokerOrderId
+            ? store.orders.find((o) => o.id !== pendingOrd.id && o.accountId === acct.id && o.brokerOrderId === recResult.brokerOrderId)
+            : null;
+          if (dupExisting) {
+            pendingOrd.status = 'CANCELLED';
+            pendingOrd.note = `Deduplicated: broker ticket ${recResult.brokerOrderId} already tracked on local record ${dupExisting.id}.`;
+            pendingOrd.reconciledAt = recResult.updatedAt;
+          } else {
+            pendingOrd.status = recResult.status;
+            pendingOrd.brokerOrderId = recResult.brokerOrderId || pendingOrd.brokerOrderId;
+            pendingOrd.filledPrice = recResult.filledPrice ?? pendingOrd.filledPrice;
+            pendingOrd.realizedPnl = recResult.realizedPnl ?? pendingOrd.realizedPnl;
+            pendingOrd.note = recResult.note;
+            pendingOrd.reconciledAt = recResult.updatedAt;
+            if (typeof recResult.realizedPnl === 'number' && recResult.realizedPnl < 0 && prevPnl == null) {
+              this.rollAccountDay(acct);
+              acct.dailySimulatedLoss = Number((acct.dailySimulatedLoss + Math.abs(recResult.realizedPnl)).toFixed(2));
+            }
+          }
+          storeDirty = true;
+
+          if (pendingOrd.status === 'PENDING_RECONCILIATION') {
+            this.saveStore(userId, store, false);
+            await this.persistStoreToSupabase(userId, store);
+            throw new Error(
+              `Order submission blocked: previous ${input.direction} order on ${input.symbol} remains pending broker confirmation (ID: ${pendingOrd.idempotencyKey}).`
+            );
+          }
+        } else if (pendingAgeMs >= 300_000) {
+          pendingOrd.status = 'REJECTED';
+          pendingOrd.note = recResult.note || `Reconciled: No broker acceptance record found after ${Math.round(pendingAgeMs / 1000)}s expiration window.`;
+          pendingOrd.reconciledAt = recResult.updatedAt || new Date().toISOString();
+          storeDirty = true;
+        } else {
+          if (storeDirty) {
+            this.saveStore(userId, store, false);
+            await this.persistStoreToSupabase(userId, store);
+          }
+          throw new Error(
+            `Order submission blocked: prior ${input.direction} order on ${input.symbol} is still awaiting reconciliation.`
+          );
+        }
+      }
+      if (storeDirty) {
+        this.saveStore(userId, store, false);
+        await this.persistStoreToSupabase(userId, store);
+      }
+    }
+
     const recentDup = store.orders.find(
       (o) =>
         o.accountId === acct.id &&
@@ -1842,18 +3156,15 @@ export class BrokerConnectionManager {
         o.direction === input.direction &&
         o.status !== 'CANCELLED' &&
         o.status !== 'REJECTED' &&
-        Date.now() - new Date(o.createdAt).getTime() < 8000
+        Date.now() - new Date(o.createdAt).getTime() < 30000
     );
     if (recentDup) {
       throw new Error(
-        `Duplicate-order protection: ${input.direction} order on ${input.symbol} was already sent to ${acct.label} within the last 8 seconds.`
+        `Duplicate-order protection: ${input.direction} order on ${input.symbol} was already sent to ${acct.label} within the last 30 seconds (status: ${recentDup.status}).`
       );
     }
 
     // 3. Validate adapter permissions & instrument compatibility
-    const adapter = this.registry.get(acct.brokerId);
-    if (!adapter) throw new Error('Broker adapter not installed.');
-    const ctx = this.toContext(acct);
     const caps = await adapter.getCapabilities(ctx);
     const supportsExecution =
       acct.environment === 'real' ? caps.liveOrderPlacementSupported : caps.demoOrderPlacementSupported;
@@ -1884,7 +3195,9 @@ export class BrokerConnectionManager {
       );
     }
     const openCount = store.orders.filter(
-      (o) => o.accountId === acct.id && (o.status === 'SUBMITTED' || o.status === 'PARTIAL')
+      (o) =>
+        o.accountId === acct.id &&
+        (o.status === 'SUBMITTED' || o.status === 'PARTIAL' || o.status === 'PENDING_RECONCILIATION')
     ).length;
     if (openCount >= limits.maxOpenPositions) {
       throw new Error(
@@ -1924,6 +3237,23 @@ export class BrokerConnectionManager {
     // 5. Execute order on broker adapter (MT5 or IQ Option on verified live mode)
     const placement = await adapter.placeOrder(this.toContext(acct), orderPayload);
 
+    if (placement.brokerOrderId) {
+      const existingTicketRecord = store.orders.find(
+        (o) => o.accountId === acct.id && o.brokerOrderId && o.brokerOrderId === placement.brokerOrderId
+      );
+      if (existingTicketRecord) {
+        if (placement.status !== existingTicketRecord.status) {
+          existingTicketRecord.status = placement.status;
+        }
+        existingTicketRecord.filledPrice = placement.filledPrice ?? existingTicketRecord.filledPrice;
+        existingTicketRecord.note = placement.message || existingTicketRecord.note;
+        store.seenIdempotencyKeys[idempotencyKey] = existingTicketRecord.id;
+        this.saveStore(userId, store, false);
+        await this.persistStoreToSupabase(userId, store);
+        return { order: existingTicketRecord, placement, duplicatePrevented: true };
+      }
+    }
+
     const record: BrokerOrderRecord = {
       id: crypto.randomUUID(),
       userId,
@@ -1948,12 +3278,14 @@ export class BrokerConnectionManager {
       reconciledAt: placement.status === 'FILLED' ? placement.submittedAt : null,
     };
 
-    if (placement.accepted) {
+    if (placement.accepted && record.status !== 'REJECTED' && record.status !== 'CANCELLED') {
       acct.dailyOrdersCount += 1;
+      store.seenIdempotencyKeys[idempotencyKey] = record.id;
+    } else if (record.status === 'PENDING_RECONCILIATION') {
+      store.seenIdempotencyKeys[idempotencyKey] = record.id;
     }
     store.orders.unshift(record);
     if (store.orders.length > 250) store.orders.length = 250;
-    store.seenIdempotencyKeys[idempotencyKey] = record.id;
     this.saveStore(userId, store, false);
     await this.persistStoreToSupabase(userId, store);
 
@@ -2013,20 +3345,75 @@ export class BrokerConnectionManager {
       const acct = store.accounts.find((a) => a.id === ord.accountId);
       if (!acct) continue;
       const adapter = this.registry.get(acct.brokerId);
-      if (!adapter?.getOrderStatus) continue;
+      if (!adapter) continue;
 
-      const res = await adapter.getOrderStatus(this.toContext(acct), ord.brokerOrderId);
+      let res: BrokerOrderReconciliationResult | null = null;
+      try {
+        if (ord.status === 'PENDING_RECONCILIATION' || !ord.brokerOrderId) {
+          if (!adapter.reconcilePendingOrder) continue;
+          res = await adapter.reconcilePendingOrder(this.toContext(acct), {
+            symbol: ord.symbol,
+            mappedSymbol: ord.mappedSymbol,
+            direction: ord.direction,
+            amount: ord.amount,
+            createdAt: ord.createdAt,
+            idempotencyKey: ord.idempotencyKey,
+          });
+        } else {
+          if (!adapter.getOrderStatus) continue;
+          res = await adapter.getOrderStatus(this.toContext(acct), ord.brokerOrderId);
+        }
+      } catch {
+        // Broker unreachable/transient error for this order: never fabricate a rejection without evidence
+        res = null;
+      }
+
+      if (res === null) {
+        continue;
+      }
+
       if (res.found) {
-        if (res.status !== ord.status || res.filledPrice !== ord.filledPrice || res.realizedPnl !== ord.realizedPnl) {
+        const wasPendingRec = ord.status === 'PENDING_RECONCILIATION';
+        const prevPnl = ord.realizedPnl;
+        const ticketChanged = Boolean(res.brokerOrderId && res.brokerOrderId !== ord.brokerOrderId);
+        const dupExisting = res.brokerOrderId
+          ? store.orders.find((o) => o.id !== ord.id && o.accountId === ord.accountId && o.brokerOrderId === res.brokerOrderId)
+          : null;
+        if (dupExisting) {
+          ord.status = 'CANCELLED';
+          ord.note = `Deduplicated: broker ticket ${res.brokerOrderId} already tracked on local record ${dupExisting.id}.`;
+          ord.reconciledAt = res.updatedAt;
+          updatedCount += 1;
+        } else if (
+          ticketChanged ||
+          res.status !== ord.status ||
+          res.filledPrice !== ord.filledPrice ||
+          res.realizedPnl !== ord.realizedPnl
+        ) {
+          if (wasPendingRec && res.status !== 'PENDING_RECONCILIATION' && res.status !== 'REJECTED' && res.status !== 'CANCELLED') {
+            this.rollAccountDay(acct);
+            acct.dailyOrdersCount += 1;
+          }
+          if (ticketChanged) {
+            ord.brokerOrderId = res.brokerOrderId;
+          }
           ord.status = res.status;
           ord.filledPrice = res.filledPrice ?? ord.filledPrice;
           ord.realizedPnl = res.realizedPnl ?? ord.realizedPnl;
           ord.note = res.note;
           ord.reconciledAt = res.updatedAt;
-          if (typeof res.realizedPnl === 'number' && res.realizedPnl < 0) {
+          if (typeof res.realizedPnl === 'number' && res.realizedPnl < 0 && prevPnl == null) {
             this.rollAccountDay(acct);
             acct.dailySimulatedLoss = Number((acct.dailySimulatedLoss + Math.abs(res.realizedPnl)).toFixed(2));
           }
+          updatedCount += 1;
+        }
+      } else if (ord.status === 'PENDING_RECONCILIATION') {
+        const orderAgeMs = Date.now() - new Date(ord.createdAt).getTime();
+        if (orderAgeMs >= 300_000) {
+          ord.status = 'REJECTED';
+          ord.note = res.note || `Reconciled: No broker acceptance record found after ${Math.round(orderAgeMs / 1000)}s settlement window.`;
+          ord.reconciledAt = res.updatedAt || new Date().toISOString();
           updatedCount += 1;
         }
       }
@@ -2149,6 +3536,24 @@ export class BrokerConnectionManager {
     await this.persistStoreToSupabase(userId, store);
     const learnedRecords = res.supported ? this.extractHistoryLearnables(acct, res.trades) : [];
     return { ...res, learnedRecords };
+  }
+
+  async reconcileActiveUsersOrders(): Promise<Array<{ userId: string; updatedCount: number }>> {
+    const results: Array<{ userId: string; updatedCount: number }> = [];
+    for (const [userId, store] of this.stores.entries()) {
+      if (!store.orders.some((o) => o.status === 'PENDING_RECONCILIATION' || o.status === 'SUBMITTED' || o.status === 'FILLED')) {
+        continue;
+      }
+      try {
+        const res = await this.reconcileOrders(userId);
+        if (res.updatedCount > 0) {
+          results.push({ userId, updatedCount: res.updatedCount });
+        }
+      } catch {
+        // ignore per-user background reconcile errors
+      }
+    }
+    return results;
   }
 
   listOrders(userId: string, accountId?: string): BrokerOrderRecord[] {

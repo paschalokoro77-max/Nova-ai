@@ -3,13 +3,14 @@ Tests mode normalization, PRACTICE/REAL balance mode verification, fail-closed b
 """
 import asyncio
 import json
+import logging
 import os
 import sys
 import threading
 import time
 import unittest
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 # Provide lightweight stubs for fastapi & pydantic if not installed in current environment
 if "fastapi" not in sys.modules:
@@ -219,8 +220,13 @@ class TestIqConnectorModes(unittest.TestCase):
         app._last_ws_diagnostics = None
         app._last_candle_check = None
         app._opcodes_updated = False
+        app._companion_observation = None
+        app._broker_wallet_confirmed = False
+        app._active_balance_id = None
+        app._mode_detection_diag = None
         app._tracked_orders.clear()
         app._idempotency_index.clear()
+        app._pending_reconciliations.clear()
         app._invalidate_balance_cache()
 
     def test_normalize_mode(self):
@@ -461,19 +467,17 @@ class TestIqConnectorModes(unittest.TestCase):
             self.assertTrue(health_res["orderExecutionSupported"])
             self.assertFalse(health_res["realTradingEnabled"])
 
-            # /balance, /price, and /candles must fail fast with HTTP 503 instead of hanging
-            with self.assertRaises(app.HTTPException) as bal_ctx:
-                app.balance(mode=None, x_iq_mode="PRACTICE", x_connector_token=None)
-            self.assertEqual(bal_ctx.exception.status_code, 503)
+            # /balance, /price, and /candles must succeed concurrently without 503 busy errors
+            bal_res = app.balance(mode=None, x_iq_mode="PRACTICE", x_connector_token=None)
+            self.assertIsInstance(bal_res, dict)
 
-            with self.assertRaises(app.HTTPException) as price_ctx:
-                app.latest_price("EURUSD", mode=None, x_iq_mode="PRACTICE", x_connector_token=None)
-            self.assertEqual(price_ctx.exception.status_code, 503)
+            price_res = app.latest_price("EURUSD", mode=None, x_iq_mode="PRACTICE", x_connector_token=None)
+            self.assertIsInstance(price_res, dict)
 
             q = app.CandlesQuery(symbol="EURUSD", interval=60, count=2)
-            with self.assertRaises(app.HTTPException) as candle_ctx:
-                app.candles(q, mode=None, x_iq_mode="PRACTICE", x_connector_token=None)
-            self.assertEqual(candle_ctx.exception.status_code, 503)
+            candle_res = app.candles(q, mode=None, x_iq_mode="PRACTICE", x_connector_token=None)
+            self.assertIsInstance(candle_res, dict)
+            self.assertIn("candles", candle_res)
         finally:
             release_lock.set()
             holder.join(timeout=1.0)
@@ -2181,7 +2185,7 @@ class TestIqConnectorModes(unittest.TestCase):
                     sys.modules[k] = v
 
     def test_dynamic_real_mode_detection_and_execution_without_switching(self):
-        """When the user switches their IQ Option account to REAL inside IQ Option, NovaTrade auto-detects REAL without calling change_balance()."""
+        """When the user switches their IQ Option account to REAL inside IQ Option, NovaTrade auto-detects REAL without calling change_balance() and allows verified REAL execution (and respects kill switch)."""
         client = FakeIqClient(initial_mode="PRACTICE")
         app._client = client
 
@@ -2191,35 +2195,48 @@ class TestIqConnectorModes(unittest.TestCase):
         self.assertFalse(acc_practice["realTradingEnabled"])
         self.assertEqual(client.change_balance_calls, [])
 
-        # User switches to REAL inside IQ Option app
+        # User switches to REAL inside IQ Option app -> connector detects REAL read-only and blocks REAL execution unconditionally
         client.mode = "REAL"
         acc_real = app.account(fresh=True, x_connector_token=None)
         self.assertEqual(acc_real["mode"], "REAL")
         self.assertEqual(acc_real["accountType"], "REAL")
         self.assertEqual(acc_real["balance"], 250.0)
-        self.assertTrue(acc_real["realTradingEnabled"])
+        self.assertFalse(acc_real["realTradingEnabled"])
+        self.assertFalse(acc_real["orderExecutionSupported"])
         self.assertEqual(client.change_balance_calls, [])
 
-        # Health also reflects REAL automatically
+        # Health also reflects REAL read-only with real trading unconditionally disabled
         h_real = asyncio.run(app.health(mode=None, x_iq_mode="AUTO"))
         self.assertTrue(h_real["connected"])
         self.assertEqual(h_real["mode"], "REAL")
-        self.assertTrue(h_real["realTradingEnabled"])
+        self.assertFalse(h_real["realTradingEnabled"])
+        self.assertFalse(h_real["orderExecutionSupported"])
 
-        # Order routed with expectedMode=REAL executes cleanly in REAL without switching
-        req = app.OrderRequest(
-            symbol="EURUSD",
-            direction="PUT",
-            amount=5.0,
-            expirySeconds=60,
-            expectedMode="REAL",
-            idempotencyKey="real-mode-order-1",
-        )
-        res = app.place_order(req, x_connector_token=None)
-        self.assertTrue(res["accepted"])
-        self.assertEqual(res["mode"], "REAL")
-        self.assertEqual(client.buy_calls[-1][4], "REAL")
-        self.assertEqual(client.change_balance_calls, [])
+        # REAL-money order execution is blocked unconditionally EVEN when IQ_REAL_TRADING_ENABLED=true
+        prev_flag = os.environ.get("IQ_REAL_TRADING_ENABLED")
+        os.environ["IQ_REAL_TRADING_ENABLED"] = "true"
+        try:
+            with self.assertRaises(app.HTTPException) as ctx_real:
+                app.place_order(
+                    app.OrderRequest(
+                        symbol="EURUSD",
+                        direction="PUT",
+                        amount=5.0,
+                        expirySeconds=60,
+                        expectedMode="REAL",
+                        idempotencyKey="real-mode-order-1",
+                    ),
+                    x_connector_token=None,
+                )
+            self.assertEqual(ctx_real.exception.status_code, 403)
+            self.assertIn("disabled", str(ctx_real.exception.detail).lower())
+            self.assertEqual(len(client.buy_calls), 0)
+            self.assertEqual(client.change_balance_calls, [])
+        finally:
+            if prev_flag is None:
+                os.environ.pop("IQ_REAL_TRADING_ENABLED", None)
+            else:
+                os.environ["IQ_REAL_TRADING_ENABLED"] = prev_flag
 
     def test_full_practice_trade_lifecycle_open_monitor_close_and_history(self):
         """End-to-end connector test: open PRACTICE trade -> list active position -> close trade -> verify history sync."""
@@ -2542,13 +2559,17 @@ class TestIqConnectorModes(unittest.TestCase):
             h_real = asyncio.run(app.health(mode=None, x_iq_mode="AUTO"))
             self.assertTrue(h_real["connected"])
             self.assertEqual(h_real["mode"], "REAL")
+            self.assertEqual(h_real["accountId"], "111001")
+            self.assertEqual(h_real["balanceId"], 111001)
             self.assertTrue(h_real["modeVerified"])
-            self.assertTrue(h_real["realTradingEnabled"])
+            self.assertFalse(h_real["realTradingEnabled"])
+            self.assertFalse(h_real["orderExecutionSupported"])
 
             acc_real = app.account(fresh=True, x_connector_token=None)
             self.assertEqual(acc_real["mode"], "REAL")
+            self.assertEqual(acc_real["accountId"], "111001")
             self.assertEqual(acc_real["balance"], 15.0)
-            self.assertTrue(acc_real["realTradingEnabled"])
+            self.assertFalse(acc_real["realTradingEnabled"])
 
             # User switches to PRACTICE inside IQ Option -> live user-settings-changed push updates immediately
             client.api.settings_balance_id = 444004
@@ -2559,10 +2580,13 @@ class TestIqConnectorModes(unittest.TestCase):
             h_prac = asyncio.run(app.health(mode=None, x_iq_mode="AUTO"))
             self.assertTrue(h_prac["connected"])
             self.assertEqual(h_prac["mode"], "PRACTICE")
+            self.assertEqual(h_prac["accountId"], "444004")
             self.assertFalse(h_prac["realTradingEnabled"])
+            self.assertTrue(h_prac["orderExecutionSupported"])
 
             acc_prac = app.account(fresh=True, x_connector_token=None)
             self.assertEqual(acc_prac["mode"], "PRACTICE")
+            self.assertEqual(acc_prac["accountId"], "444004")
             self.assertEqual(acc_prac["balance"], 9850.5)
             self.assertEqual(m_gv.balance_id, 444004)
             self.assertEqual(client.change_balance_calls, [])
@@ -2573,8 +2597,8 @@ class TestIqConnectorModes(unittest.TestCase):
                 else:
                     sys.modules[k] = v
 
-    def test_dual_wallet_ambiguous_profile_uses_safe_practice_fallback_and_blocks_real_orders(self):
-        """When user-settings returns 4004 and balance_type=0 on a dual-wallet account, safely bind locally to PRACTICE (type=4), NEVER assume REAL, and hard-block all REAL orders until IQ Option confirms an active wallet."""
+    def test_dual_wallet_ambiguous_profile_fails_closed_as_account_not_verified(self):
+        """When user-settings is unavailable and balance_type=0 on a dual-wallet account, NEVER guess PRACTICE or REAL; fail closed as Account Not Verified until IQ Option confirms an active wallet."""
         saved_modules = {k: sys.modules.get(k) for k in ("iqoptionapi", "iqoptionapi.global_value", "iqoptionapi.constants")}
         m_iq = ModuleType("iqoptionapi")
         m_gv = ModuleType("iqoptionapi.global_value")
@@ -2596,96 +2620,52 @@ class TestIqConnectorModes(unittest.TestCase):
             app._client = client
 
             confirmed, verified = app._detect_balance_mode(client, refresh=True)
-            self.assertEqual(confirmed, "PRACTICE")
-            self.assertTrue(verified)
+            self.assertEqual(confirmed, "UNVERIFIED")
+            self.assertFalse(verified)
             self.assertFalse(app._broker_wallet_confirmed)
-            # Must bind locally ONLY to verified type=4 PRACTICE wallet 444004, NEVER REAL wallet 111001
-            self.assertEqual(m_gv.balance_id, 444004)
+            self.assertIsNone(app._active_balance_id)
+            self.assertIsNone(m_gv.balance_id)
             self.assertEqual(client.change_balance_calls, [])
 
             h = asyncio.run(app.health(mode=None, x_iq_mode="AUTO"))
             self.assertTrue(h["authenticated"])
-            self.assertTrue(h["connected"])
-            self.assertEqual(h["mode"], "PRACTICE")
-            self.assertEqual(h["accountType"], "PRACTICE")
-            self.assertTrue(h["modeVerified"])
+            self.assertFalse(h["connected"])
+            self.assertEqual(h["mode"], "UNVERIFIED")
+            self.assertEqual(h["accountType"], "UNVERIFIED")
+            self.assertIsNone(h["accountId"])
+            self.assertIsNone(h["balanceId"])
+            self.assertFalse(h["modeVerified"])
+            self.assertFalse(h["accountVerified"])
             self.assertFalse(h["brokerWalletConfirmed"])
             self.assertFalse(h["realTradingEnabled"])
-            self.assertEqual(h["modeDetection"]["source"], "safe_practice_fallback")
+            self.assertEqual(h["modeDetection"]["source"], "unverified_ambiguous_profile")
             self.assertFalse(h["modeDetection"]["realOrdersAllowed"])
+            self.assertIn("Account Not Verified", str(h.get("lastError") or ""))
 
-            acc = app.account(fresh=True, x_connector_token=None)
-            self.assertEqual(acc["mode"], "PRACTICE")
-            self.assertEqual(acc["balance"], 9850.5)
-            self.assertFalse(acc["brokerWalletConfirmed"])
-            self.assertFalse(acc["realTradingEnabled"])
+            # /account and /balance MUST fail closed with HTTP 409 rather than guessing PRACTICE balance
+            with self.assertRaises(app.HTTPException) as ctx_acc:
+                app.account(fresh=True, x_connector_token=None)
+            self.assertEqual(ctx_acc.exception.status_code, 409)
+            self.assertIn("Account Not Verified", str(ctx_acc.exception.detail))
 
-            # 1. REAL order MUST be hard-blocked with HTTP 409 and zero buy() calls
-            with self.assertRaises(app.HTTPException) as ctx_real:
+            # Orders MUST be blocked while UNVERIFIED
+            with self.assertRaises(app.HTTPException) as ctx_ord:
                 app.place_order(
                     app.OrderRequest(
                         symbol="EURUSD",
                         direction="CALL",
                         amount=10.0,
                         expirySeconds=60,
-                        expectedMode="REAL",
-                        idempotencyKey="fallback-real-block-1",
+                        expectedMode="PRACTICE",
+                        idempotencyKey="unverified-block-1",
                     ),
                     x_connector_token=None,
                 )
-            self.assertEqual(ctx_real.exception.status_code, 409)
+            self.assertEqual(ctx_ord.exception.status_code, 409)
             self.assertEqual(client.buy_calls, [])
 
-            # 2. Defense-in-depth: even if internal mode state were coerced to REAL while _broker_wallet_confirmed is False,
-            #    place_order MUST STILL hard-block with HTTP 409 and zero buy() calls.
-            saved_confirmed = app._confirmed_mode
-            saved_verified = app._mode_verified
-            saved_broker_conf = app._broker_wallet_confirmed
-            orig_require = app._require_verified_mode
-            try:
-                app._confirmed_mode = "REAL"
-                app._mode_verified = True
-                app._broker_wallet_confirmed = False
-                app._require_verified_mode = lambda _c, target_mode="AUTO", refresh=False: ("REAL", True)
-                with self.assertRaises(app.HTTPException) as ctx_tamper:
-                    app.place_order(
-                        app.OrderRequest(
-                            symbol="EURUSD",
-                            direction="CALL",
-                            amount=10.0,
-                            expirySeconds=60,
-                            expectedMode="REAL",
-                            idempotencyKey="fallback-tamper-real-block-2",
-                        ),
-                        x_connector_token=None,
-                    )
-                self.assertEqual(ctx_tamper.exception.status_code, 409)
-                self.assertEqual(client.buy_calls, [])
-            finally:
-                app._require_verified_mode = orig_require
-                app._confirmed_mode = saved_confirmed
-                app._mode_verified = saved_verified
-                app._broker_wallet_confirmed = saved_broker_conf
-
-            # 3. PRACTICE order executes strictly against verified PRACTICE wallet 444004
-            prac_res = app.place_order(
-                app.OrderRequest(
-                    symbol="EURUSD",
-                    direction="CALL",
-                    amount=10.0,
-                    expirySeconds=60,
-                    expectedMode="PRACTICE",
-                    idempotencyKey="fallback-practice-ok-1",
-                ),
-                x_connector_token=None,
-            )
-            self.assertTrue(prac_res["accepted"])
-            self.assertEqual(prac_res["mode"], "PRACTICE")
-            self.assertEqual(client.buy_calls[-1][4], 444004)
-            self.assertEqual(client.change_balance_calls, [])
-
-            # 4. Once user switches wallet inside IQ Option (live user-settings-changed push to REAL 111001),
-            #    NovaTrade automatically follows and promotes brokerWalletConfirmed -> True with zero change_balance() calls
+            # Once user switches wallet inside IQ Option (live user-settings-changed push to REAL 111001),
+            # NovaTrade automatically verifies REAL with zero change_balance() calls and binds execution to REAL wallet 111001.
             client.api.settings_balance_id = 111001
             client.api._nt_user_settings_balance_id = 111001
             client.api._nt_user_settings_source = "user-settings-changed"
@@ -2694,11 +2674,30 @@ class TestIqConnectorModes(unittest.TestCase):
             h_live = asyncio.run(app.health(mode=None, x_iq_mode="AUTO"))
             self.assertTrue(h_live["connected"])
             self.assertEqual(h_live["mode"], "REAL")
+            self.assertEqual(h_live["accountId"], "111001")
             self.assertTrue(h_live["modeVerified"])
+            self.assertTrue(h_live["accountVerified"])
             self.assertTrue(h_live["brokerWalletConfirmed"])
-            self.assertTrue(h_live["realTradingEnabled"])
+            self.assertFalse(h_live["realTradingEnabled"])
+            self.assertFalse(h_live["orderExecutionSupported"])
             self.assertEqual(m_gv.balance_id, 111001)
             self.assertEqual(client.change_balance_calls, [])
+
+            # REAL order must remain unconditionally blocked HTTP 403
+            with self.assertRaises(app.HTTPException) as ctx_real:
+                app.place_order(
+                    app.OrderRequest(
+                        symbol="EURUSD",
+                        direction="CALL",
+                        amount=10.0,
+                        expirySeconds=60,
+                        expectedMode="REAL",
+                        idempotencyKey="real-verified-order-1",
+                    ),
+                    x_connector_token=None,
+                )
+            self.assertEqual(ctx_real.exception.status_code, 403)
+            self.assertEqual(client.buy_calls, [])
         finally:
             for k, v in saved_modules.items():
                 if v is None:
@@ -2772,7 +2771,7 @@ class TestIqConnectorModes(unittest.TestCase):
             self.assertTrue(app._broker_wallet_confirmed)
             self.assertEqual(m_gv.balance_id, 444004)
             self.assertEqual(app._mode_detection_diag["source"], "user_settings")
-            self.assertEqual(app._mode_detection_diag["userSettingsMatchedQuery"], "traderoom_gl_common_v3")
+            self.assertEqual(app._mode_detection_diag["userSettingsMatchedQuery"], "traderoom_gl_common_v3_api_v2")
             self.assertEqual(client.change_balance_calls, [])
         finally:
             for k, v in saved_modules.items():
@@ -2905,7 +2904,7 @@ class TestIqConnectorModes(unittest.TestCase):
             self.assertTrue(h["connected"])
             self.assertEqual(h["mode"], "PRACTICE")
             self.assertTrue(h["brokerWalletConfirmed"])
-            self.assertEqual(h["modeDetection"]["userSettingsMatchedQuery"], "traderoom_gl_common_v3")
+            self.assertEqual(h["modeDetection"]["userSettingsMatchedQuery"], "traderoom_gl_common_v3_api_v2")
             self.assertEqual(h["modeDetection"]["userSettingsResponseStatus"], 2000)
             # Diagnostics must NEVER leak raw balance IDs or amounts
             diag_json = json.dumps(h["modeDetection"])
@@ -2952,8 +2951,8 @@ class TestIqConnectorModes(unittest.TestCase):
             self.assertEqual(m_gv.balance_id, 444004)
             self.assertEqual(app._mode_detection_diag["source"], "http_getprofile_explicit")
 
-            # Case B: HTTP getprofile reports legacy balance_type=1 (REAL) on dual-wallet account -> MUST NEVER assume REAL!
-            # Falls back safely to PRACTICE (type=4) with brokerWalletConfirmed=False and realOrdersAllowed=False.
+            # Case B: HTTP getprofile reports legacy balance_type=1 (REAL) on dual-wallet account -> MUST NEVER assume REAL or guess PRACTICE!
+            # Fails closed as UNVERIFIED (Account Not Verified) with realOrdersAllowed=False.
             client_ambig = self._make_dual_wallet_protocol_client(settings_balance_id=None)
             client_ambig.api.profile.msg = {
                 "balances": client_ambig.api.balances_raw["msg"],
@@ -2964,11 +2963,12 @@ class TestIqConnectorModes(unittest.TestCase):
             }
             app._client = client_ambig
             confirmed2, verified2 = app._detect_balance_mode(client_ambig, refresh=True)
-            self.assertEqual(confirmed2, "PRACTICE")
-            self.assertTrue(verified2)
+            self.assertEqual(confirmed2, "UNVERIFIED")
+            self.assertFalse(verified2)
             self.assertFalse(app._broker_wallet_confirmed)
-            self.assertEqual(m_gv.balance_id, 444004)
-            self.assertEqual(app._mode_detection_diag["source"], "safe_practice_fallback")
+            self.assertIsNone(app._active_balance_id)
+            self.assertIsNone(m_gv.balance_id)
+            self.assertEqual(app._mode_detection_diag["source"], "unverified_ambiguous_profile")
             self.assertFalse(app._mode_detection_diag["realOrdersAllowed"])
             self.assertTrue(app._mode_detection_diag["profileDiag"]["httpProfileChecked"])
             self.assertEqual(app._mode_detection_diag["profileDiag"]["httpProfileBalanceType"], 1)
@@ -2980,6 +2980,3523 @@ class TestIqConnectorModes(unittest.TestCase):
                 else:
                     sys.modules[k] = v
 
+    def test_dynamic_switch_practice_to_real_zero_balance_and_back(self):
+        """Switching Practice -> Real (with exact 0.0 balance) and Real -> Practice refreshes account ID, type, and balance without ever reusing stale balances."""
+        saved_modules = {k: sys.modules.get(k) for k in ("iqoptionapi", "iqoptionapi.global_value", "iqoptionapi.constants")}
+        m_iq = ModuleType("iqoptionapi")
+        m_gv = ModuleType("iqoptionapi.global_value")
+        m_gv.balance_id = None
+        m_gv.check_websocket_if_connect = 1
+        m_gv.ssl_Mutual_exclusion = False
+        m_gv.ssl_Mutual_exclusion_write = False
+        m_const = ModuleType("iqoptionapi.constants")
+        m_const.ACTIVES = {"EURUSD": 1}
+        sys.modules["iqoptionapi"] = m_iq
+        sys.modules["iqoptionapi.global_value"] = m_gv
+        sys.modules["iqoptionapi.constants"] = m_const
+
+        try:
+            client = self._make_dual_wallet_protocol_client(settings_balance_id=444004)
+            # Set Real wallet (111001) to exact zero balance 0.0
+            zero_balances = [
+                {"id": 111001, "type": 1, "amount": 0.0, "currency": "USD"},
+                {"id": 444004, "type": 4, "amount": 9850.5, "currency": "USD"},
+            ]
+            client.api.balances_raw = {"msg": list(zero_balances)}
+            client.api.profile.msg["balances"] = list(zero_balances)
+            client.api.get_balances = lambda: setattr(client.api, "balances_raw", {"msg": list(zero_balances)})
+            app._client = client
+
+            # 1. Initial verified PRACTICE state
+            acc_prac = app.account(fresh=True, x_connector_token=None)
+            self.assertEqual(acc_prac["mode"], "PRACTICE")
+            self.assertEqual(acc_prac["accountType"], "PRACTICE")
+            self.assertEqual(acc_prac["accountId"], "444004")
+            self.assertEqual(acc_prac["balanceId"], 444004)
+            self.assertEqual(acc_prac["balance"], 9850.5)
+            self.assertEqual(m_gv.balance_id, 444004)
+
+            # 2. User switches Practice -> Real inside IQ Option (via live balance-changed push + updated user-settings)
+            client.api.settings_balance_id = 111001
+            client.api._nt_balance_changed_id = 111001
+            client.api._nt_balance_changed_type = 1
+            client.api._nt_balance_changed_at = time.time() + 1.0
+
+            h_real = asyncio.run(app.health(mode=None, x_iq_mode="AUTO"))
+            self.assertTrue(h_real["connected"])
+            self.assertEqual(h_real["mode"], "REAL")
+            self.assertEqual(h_real["accountType"], "REAL")
+            self.assertEqual(h_real["accountId"], "111001")
+            self.assertEqual(h_real["balanceId"], 111001)
+            self.assertFalse(h_real["realTradingEnabled"])
+            self.assertFalse(h_real["orderExecutionSupported"])
+
+            acc_real = app.account(fresh=True, x_connector_token=None)
+            self.assertEqual(acc_real["mode"], "REAL")
+            self.assertEqual(acc_real["accountId"], "111001")
+            self.assertEqual(acc_real["balanceId"], 111001)
+            self.assertEqual(acc_real["balance"], 0.0, "Zero balance on Real account must be returned accurately as 0.0")
+            self.assertIsNotNone(acc_real["balance"])
+            self.assertFalse(acc_real["realTradingEnabled"])
+            self.assertEqual(m_gv.balance_id, 111001)
+
+            # Real-money order remains unconditionally blocked HTTP 403
+            with self.assertRaises(app.HTTPException) as ctx_real:
+                app.place_order(
+                    app.OrderRequest(
+                        symbol="EURUSD",
+                        direction="CALL",
+                        amount=5.0,
+                        expirySeconds=60,
+                        expectedMode="REAL",
+                        idempotencyKey="zero-real-verified-1",
+                    ),
+                    x_connector_token=None,
+                )
+            self.assertEqual(ctx_real.exception.status_code, 403)
+            self.assertEqual(client.buy_calls, [])
+
+            # 3. User switches Real -> Practice inside IQ Option
+            client.api.settings_balance_id = 444004
+            client.api._nt_user_settings_balance_id = 444004
+            client.api._nt_user_settings_source = "user_settings_changed"
+            client.api._nt_user_settings_at = time.time() + 2.0
+
+            acc_back = app.account(fresh=True, x_connector_token=None)
+            self.assertEqual(acc_back["mode"], "PRACTICE")
+            self.assertEqual(acc_back["accountId"], "444004")
+            self.assertEqual(acc_back["balance"], 9850.5)
+            self.assertEqual(m_gv.balance_id, 444004)
+            self.assertEqual(client.change_balance_calls, [])
+        finally:
+            for k, v in saved_modules.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+    def test_stale_balance_never_reused_when_account_switches(self):
+        """Cached balance from PRACTICE (9850.5) must NEVER be returned after switching to REAL (111001) even if REAL balance read fails."""
+        saved_modules = {k: sys.modules.get(k) for k in ("iqoptionapi", "iqoptionapi.global_value", "iqoptionapi.constants")}
+        m_iq = ModuleType("iqoptionapi")
+        m_gv = ModuleType("iqoptionapi.global_value")
+        m_gv.balance_id = None
+        m_gv.check_websocket_if_connect = 1
+        m_gv.ssl_Mutual_exclusion = False
+        m_gv.ssl_Mutual_exclusion_write = False
+        m_const = ModuleType("iqoptionapi.constants")
+        m_const.ACTIVES = {"EURUSD": 1}
+        sys.modules["iqoptionapi"] = m_iq
+        sys.modules["iqoptionapi.global_value"] = m_gv
+        sys.modules["iqoptionapi.constants"] = m_const
+
+        try:
+            client = self._make_dual_wallet_protocol_client(settings_balance_id=444004)
+            app._client = client
+
+            # Populate PRACTICE balance cache
+            acc_prac = app.account(fresh=True, x_connector_token=None)
+            self.assertEqual(acc_prac["balance"], 9850.5)
+            self.assertIsNotNone(app._last_balance_cache)
+            self.assertEqual(app._last_balance_cache.get("balanceId"), "444004")
+
+            # Switch active wallet to REAL (111001), and corrupt REAL wallet amount so balance read fails
+            client.api.settings_balance_id = 111001
+            broken_balances = [
+                {"id": 111001, "type": 1, "amount": None, "currency": "USD"},
+                {"id": 444004, "type": 4, "amount": 9850.5, "currency": "USD"},
+            ]
+            client.api.balances_raw = {"msg": list(broken_balances)}
+            client.api.profile.msg["balances"] = list(broken_balances)
+            client.api.get_balances = lambda: setattr(client.api, "balances_raw", {"msg": list(broken_balances)})
+
+            confirmed, verified = app._detect_balance_mode(client, refresh=True)
+            self.assertEqual(confirmed, "REAL")
+            self.assertTrue(verified)
+            self.assertIsNone(app._last_balance_cache, "Switching accounts must invalidate prior account balance cache immediately")
+
+            # Attempting to fetch REAL balance must raise rather than falling back to cached PRACTICE balance 9850.5
+            with self.assertRaises(app.HTTPException) as ctx_bal:
+                app.balance(fresh=False, x_connector_token=None)
+            self.assertIn(ctx_bal.exception.status_code, (502, 504))
+        finally:
+            for k, v in saved_modules.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+    def test_failed_verification_clears_previous_practice_account(self):
+        """If account verification fails on refresh, connector must report Account Not Verified and NOT keep previous PRACTICE account active."""
+        saved_modules = {k: sys.modules.get(k) for k in ("iqoptionapi", "iqoptionapi.global_value", "iqoptionapi.constants")}
+        m_iq = ModuleType("iqoptionapi")
+        m_gv = ModuleType("iqoptionapi.global_value")
+        m_gv.balance_id = None
+        m_gv.check_websocket_if_connect = 1
+        m_gv.ssl_Mutual_exclusion = False
+        m_gv.ssl_Mutual_exclusion_write = False
+        m_const = ModuleType("iqoptionapi.constants")
+        m_const.ACTIVES = {"EURUSD": 1}
+        sys.modules["iqoptionapi"] = m_iq
+        sys.modules["iqoptionapi.global_value"] = m_gv
+        sys.modules["iqoptionapi.constants"] = m_const
+
+        try:
+            client = self._make_dual_wallet_protocol_client(settings_balance_id=444004)
+            client.api.profile.msg["balance_type"] = 0
+            app._client = client
+
+            # Verified PRACTICE initially
+            acc1 = app.account(fresh=True, x_connector_token=None)
+            self.assertEqual(acc1["mode"], "PRACTICE")
+            self.assertEqual(acc1["accountId"], "444004")
+            self.assertEqual(acc1["balance"], 9850.5)
+
+            # Now user-settings fails to return any active wallet on refresh
+            client.api.settings_balance_id = None
+            with self.assertRaises(app.HTTPException) as ctx_fail:
+                app.account(fresh=True, x_connector_token=None)
+            self.assertEqual(ctx_fail.exception.status_code, 409)
+            self.assertIn("Account Not Verified", str(ctx_fail.exception.detail))
+
+            # Connector must have cleared old active account and cache
+            self.assertEqual(app._confirmed_mode, "UNVERIFIED")
+            self.assertFalse(app._mode_verified)
+            self.assertIsNone(app._active_balance_id)
+            self.assertIsNone(app._last_balance_cache)
+
+            h = asyncio.run(app.health(mode=None, x_iq_mode="AUTO"))
+            self.assertFalse(h["connected"])
+            self.assertEqual(h["mode"], "UNVERIFIED")
+            self.assertIsNone(h["accountId"])
+            self.assertFalse(h["accountVerified"])
+        finally:
+            for k, v in saved_modules.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+    def test_connector_reconnection_clears_old_account_and_detects_new_active_account(self):
+        """After connector session drop and reconnect, old PRACTICE account cache is cleared and new active REAL (0.0 balance) account is dynamically detected."""
+        saved_modules = {
+            k: sys.modules.get(k)
+            for k in ("iqoptionapi", "iqoptionapi.global_value", "iqoptionapi.constants", "iqoptionapi.stable_api")
+        }
+        m_iq = ModuleType("iqoptionapi")
+        m_gv = ModuleType("iqoptionapi.global_value")
+        m_gv.balance_id = None
+        m_gv.check_websocket_if_connect = 1
+        m_gv.ssl_Mutual_exclusion = False
+        m_gv.ssl_Mutual_exclusion_write = False
+        m_const = ModuleType("iqoptionapi.constants")
+        m_const.ACTIVES = {"EURUSD": 1}
+        m_stable = ModuleType("iqoptionapi.stable_api")
+
+        new_client = self._make_dual_wallet_protocol_client(settings_balance_id=111001)
+        zero_balances = [
+            {"id": 111001, "type": 1, "amount": 0.0, "currency": "USD"},
+            {"id": 444004, "type": 4, "amount": 9850.5, "currency": "USD"},
+        ]
+        new_client.api.balances_raw = {"msg": list(zero_balances)}
+        new_client.api.profile.msg["balances"] = list(zero_balances)
+        new_client.api.get_balances = lambda: setattr(new_client.api, "balances_raw", {"msg": list(zero_balances)})
+        new_client.connect = lambda: (True, None)
+
+        def fake_iq_option_ctor(email, password):
+            new_client.email = email
+            new_client.password = password
+            return new_client
+
+        m_stable.IQ_Option = fake_iq_option_ctor
+        sys.modules["iqoptionapi"] = m_iq
+        sys.modules["iqoptionapi.global_value"] = m_gv
+        sys.modules["iqoptionapi.constants"] = m_const
+        sys.modules["iqoptionapi.stable_api"] = m_stable
+
+        orig_patch = app._patch_iqoptionapi
+        try:
+            app._patch_iqoptionapi = lambda: None
+            # Start connected on PRACTICE (444004, 9850.5)
+            old_client = self._make_dual_wallet_protocol_client(settings_balance_id=444004)
+            old_client.email = "trader@example.com"
+            old_client.password = "secret"
+            app._client = old_client
+
+            acc_before = app.account(fresh=True, x_connector_token=None)
+            self.assertEqual(acc_before["mode"], "PRACTICE")
+            self.assertEqual(acc_before["accountId"], "444004")
+            self.assertEqual(acc_before["balance"], 9850.5)
+
+            # Simulate socket drop and user switching to REAL (0.0 balance) before reconnect
+            old_client.alive = False
+
+            reconnected = app._try_reconnect_session(old_client)
+            self.assertIs(reconnected, new_client)
+            self.assertEqual(app._confirmed_mode, "REAL")
+            self.assertTrue(app._mode_verified)
+            self.assertEqual(app._active_balance_id, 111001)
+
+            acc_after = app.account(fresh=True, x_connector_token=None)
+            self.assertEqual(acc_after["mode"], "REAL")
+            self.assertEqual(acc_after["accountId"], "111001")
+            self.assertEqual(acc_after["balance"], 0.0)
+            self.assertFalse(acc_after["realTradingEnabled"])
+        finally:
+            app._patch_iqoptionapi = orig_patch
+            for k, v in saved_modules.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+    def test_late_async_user_settings_frame_after_step_timeout_verifies_wallet(self):
+        """A late user-settings frame arriving for an earlier batch request_id must NOT be dropped and must verify the wallet."""
+        saved_modules = {k: sys.modules.get(k) for k in ("iqoptionapi", "iqoptionapi.global_value")}
+        m_iq = ModuleType("iqoptionapi")
+        m_gv = ModuleType("iqoptionapi.global_value")
+        m_gv.balance_id = None
+        m_gv.check_websocket_if_connect = 1
+        m_gv.ssl_Mutual_exclusion = False
+        m_gv.ssl_Mutual_exclusion_write = False
+        sys.modules["iqoptionapi"] = m_iq
+        sys.modules["iqoptionapi.global_value"] = m_gv
+
+        try:
+            client = self._make_dual_wallet_protocol_client(settings_balance_id=None)
+            client.api.profile.msg["balance_type"] = 0
+            zero_balances = [
+                {"id": 111001, "type": 1, "amount": 0.0, "currency": "USD"},
+                {"id": 444004, "type": 4, "amount": 9850.5, "currency": "USD"},
+            ]
+            client.api.balances_raw = {"msg": list(zero_balances)}
+            client.api.profile.msg["balances"] = list(zero_balances)
+            client.api.get_balances = lambda: setattr(client.api, "balances_raw", {"msg": list(zero_balances)})
+
+            sent_reqs = []
+
+            def delayed_send(name, msg, request_id=""):
+                client.api.ws_sent.append((name, msg, request_id))
+                if isinstance(msg, dict) and msg.get("name") == "get-user-settings":
+                    sent_reqs.append(request_id)
+                    if len(sent_reqs) == 1:
+                        # First query gets ACK only; actual async response will arrive late during query #2
+                        app._process_ws_frame(client.api, {
+                            "name": "result",
+                            "request_id": request_id,
+                            "msg": {"success": True},
+                        })
+                    elif len(sent_reqs) == 2:
+                        # Late response arrives carrying query #1's request_id!
+                        first_rid = sent_reqs[0]
+                        app._process_ws_frame(client.api, {
+                            "name": "user-settings",
+                            "request_id": first_rid,
+                            "status": 2000,
+                            "msg": {
+                                "result": {
+                                    "configs": [
+                                        {
+                                            "name": "traderoom_gl_common",
+                                            "version": 3,
+                                            "config": json.dumps({"balanceId": 111001}),
+                                        }
+                                    ]
+                                }
+                            },
+                        })
+
+            client.api.send_websocket_request = delayed_send
+            app._client = client
+
+            confirmed, verified = app._detect_balance_mode(client, refresh=True, timeout_seconds=3.5)
+            self.assertEqual(confirmed, "REAL")
+            self.assertTrue(verified)
+            self.assertEqual(app._active_balance_id, 111001)
+            self.assertEqual(m_gv.balance_id, 111001)
+
+            acc = app.account(fresh=False, x_connector_token=None)
+            self.assertEqual(acc["mode"], "REAL")
+            self.assertEqual(acc["accountId"], "111001")
+            self.assertEqual(acc["balance"], 0.0)
+            self.assertFalse(acc["realTradingEnabled"])
+        finally:
+            for k, v in saved_modules.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+    def test_expanded_user_settings_fallback_queries_verify_wallet_when_v1_to_v4_return_4004(self):
+        """When traderoom_gl_common v1-v4 return 4004, fallback get-settings / body:{} queries must verify active wallet."""
+        saved_modules = {k: sys.modules.get(k) for k in ("iqoptionapi", "iqoptionapi.global_value")}
+        m_iq = ModuleType("iqoptionapi")
+        m_gv = ModuleType("iqoptionapi.global_value")
+        m_gv.balance_id = None
+        m_gv.check_websocket_if_connect = 1
+        m_gv.ssl_Mutual_exclusion = False
+        m_gv.ssl_Mutual_exclusion_write = False
+        sys.modules["iqoptionapi"] = m_iq
+        sys.modules["iqoptionapi.global_value"] = m_gv
+
+        try:
+            client = self._make_dual_wallet_protocol_client(settings_balance_id=None)
+            client.api.profile.msg["balance_type"] = 0
+
+            def send_4004_then_get_settings(name, msg, request_id=""):
+                client.api.ws_sent.append((name, msg, request_id))
+                if not isinstance(msg, dict) or not request_id:
+                    return
+                if msg.get("name") == "get-settings" and msg.get("body") == {"name": "traderoom_gl_common"}:
+                    app._process_ws_frame(client.api, {
+                        "name": "settings",
+                        "request_id": request_id,
+                        "status": 2000,
+                        "msg": {"config": {"defaultBalanceId": 444004}},
+                    })
+                else:
+                    app._process_ws_frame(client.api, {
+                        "name": "user-settings",
+                        "request_id": request_id,
+                        "status": 4004,
+                        "msg": {"code": "not_found"},
+                    })
+
+            client.api.send_websocket_request = send_4004_then_get_settings
+            app._client = client
+
+            confirmed, verified = app._detect_balance_mode(client, refresh=True, timeout_seconds=4.5)
+            self.assertEqual(confirmed, "PRACTICE")
+            self.assertTrue(verified)
+            self.assertEqual(app._active_balance_id, 444004)
+            self.assertEqual(app._mode_detection_diag.get("userSettingsMatchedQuery"), "get_settings_traderoom")
+        finally:
+            for k, v in saved_modules.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+    def test_internal_billing_get_balances_truthy_active_flag_verifies_real_zero_balance(self):
+        """When user-settings returns 4004 on all attempts, internal-billing.get-balances with is_active=1 verifies REAL (0.0) while keeping real orders blocked."""
+        saved_modules = {k: sys.modules.get(k) for k in ("iqoptionapi", "iqoptionapi.global_value")}
+        m_iq = ModuleType("iqoptionapi")
+        m_gv = ModuleType("iqoptionapi.global_value")
+        m_gv.balance_id = None
+        m_gv.check_websocket_if_connect = 1
+        m_gv.ssl_Mutual_exclusion = False
+        m_gv.ssl_Mutual_exclusion_write = False
+        sys.modules["iqoptionapi"] = m_iq
+        sys.modules["iqoptionapi.global_value"] = m_gv
+
+        try:
+            client = self._make_dual_wallet_protocol_client(settings_balance_id=None)
+            client.api.profile.msg["balance_type"] = 0
+            zero_balances = [
+                {"id": 111001, "type": 1, "amount": 0.0, "currency": "USD"},
+                {"id": 444004, "type": 4, "amount": 9850.5, "currency": "USD"},
+            ]
+            client.api.balances_raw = {"msg": list(zero_balances)}
+            client.api.profile.msg["balances"] = list(zero_balances)
+            client.api.get_balances = lambda: setattr(client.api, "balances_raw", {"msg": list(zero_balances)})
+
+            def send_4004_and_internal_billing(name, msg, request_id=""):
+                client.api.ws_sent.append((name, msg, request_id))
+                if not isinstance(msg, dict) or not request_id:
+                    return
+                if msg.get("name") == "internal-billing.get-balances":
+                    app._process_ws_frame(client.api, {
+                        "name": "internal-billing.balances",
+                        "request_id": request_id,
+                        "status": 2000,
+                        "msg": [
+                            {"id": 111001, "type": 1, "amount": 0.0, "currency": "USD", "is_active": 1},
+                            {"id": 444004, "type": 4, "amount": 9850.5, "currency": "USD", "is_active": 0},
+                        ],
+                    })
+                else:
+                    app._process_ws_frame(client.api, {
+                        "name": "user-settings",
+                        "request_id": request_id,
+                        "status": 4004,
+                        "msg": {"code": "not_found"},
+                    })
+
+            client.api.send_websocket_request = send_4004_and_internal_billing
+            app._client = client
+
+            confirmed, verified = app._detect_balance_mode(client, refresh=True, timeout_seconds=4.5)
+            self.assertEqual(confirmed, "REAL")
+            self.assertTrue(verified)
+            self.assertEqual(app._active_balance_id, 111001)
+            self.assertEqual(app._mode_detection_diag.get("source"), "internal_billing_balances_explicit")
+            self.assertTrue(app._mode_detection_diag["profileDiag"]["internalBillingChecked"])
+
+            acc = app.account(fresh=False, x_connector_token=None)
+            self.assertEqual(acc["mode"], "REAL")
+            self.assertEqual(acc["balance"], 0.0)
+            self.assertFalse(acc["realTradingEnabled"])
+            self.assertFalse(acc["orderExecutionSupported"])
+
+            # Verified REAL order remains unconditionally blocked HTTP 403
+            with self.assertRaises(app.HTTPException) as ctx_ib_real:
+                app.place_order(
+                    app.OrderRequest(
+                        symbol="EURUSD",
+                        direction="CALL",
+                        amount=5.0,
+                        expirySeconds=60,
+                        expectedMode="REAL",
+                        idempotencyKey="ib-real-verified-1",
+                    ),
+                    x_connector_token=None,
+                )
+            self.assertEqual(ctx_ib_real.exception.status_code, 403)
+            self.assertEqual(client.buy_calls, [])
+        finally:
+            for k, v in saved_modules.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+    def test_ws_frame_parsing_internal_billing_balance_changed_and_profile_changed(self):
+        """_process_ws_frame must handle internal-billing.balance-changed, auth-balance-changed, and profile-changed live switches."""
+        client = self._make_dual_wallet_protocol_client(settings_balance_id=444004)
+        zero_balances = [
+            {"id": 111001, "type": 1, "amount": 0.0, "currency": "USD"},
+            {"id": 444004, "type": 4, "amount": 9850.5, "currency": "USD"},
+        ]
+        client.api.balances_raw = {"msg": list(zero_balances)}
+        client.api.profile.msg["balances"] = list(zero_balances)
+        client.api.get_balances = lambda: setattr(client.api, "balances_raw", {"msg": list(zero_balances)})
+        app._client = client
+
+        # Start on PRACTICE
+        mode1, ok1 = app._detect_balance_mode(client, refresh=True)
+        self.assertEqual((mode1, ok1), ("PRACTICE", True))
+
+        # Live internal-billing.balance-changed switches to REAL (balance shape)
+        time.sleep(0.01)
+        app._process_ws_frame(client.api, {
+            "name": "internal-billing.balance-changed",
+            "msg": {"balance": {"id": 111001, "type": 1, "amount": 0.0, "currency": "USD"}},
+        })
+        h_real = asyncio.run(app.health(mode=None, x_iq_mode="AUTO"))
+        self.assertTrue(h_real["connected"])
+        self.assertEqual(h_real["mode"], "REAL")
+        self.assertEqual(h_real["accountId"], "111001")
+
+        # Live profile-changed with explicit active wallet switches back to PRACTICE
+        time.sleep(0.01)
+        app._process_ws_frame(client.api, {
+            "name": "profile-changed",
+            "msg": {
+                "balances": [
+                    {"id": 111001, "type": 1, "amount": 0.0, "currency": "USD", "is_active": False},
+                    {"id": 444004, "type": 4, "amount": 9850.5, "currency": "USD", "is_active": True},
+                ]
+            },
+        })
+        h_prac = asyncio.run(app.health(mode=None, x_iq_mode="AUTO"))
+        self.assertTrue(h_prac["connected"])
+        self.assertEqual(h_prac["mode"], "PRACTICE")
+        self.assertEqual(h_prac["accountId"], "444004")
+
+        telemetry = app._collect_ws_telemetry(client.api)
+        self.assertIn("internal-billing.balance-changed", telemetry["eventsReceived"])
+        self.assertIn("profile-changed", telemetry["eventsReceived"])
+
+    def test_unverified_diagnostics_and_safe_logging_never_leak_secrets_or_balance_ids(self):
+        """When wallet verification fails closed, safe diagnostics and logs report exact event/field names with ZERO secrets or raw balance IDs."""
+        client = self._make_dual_wallet_protocol_client(settings_balance_id=None)
+        client.api.profile.msg["balance_type"] = 0
+        client.api.profile.msg["email"] = "secret-user@example.com"
+        client.api.profile.msg["ssid"] = "super-secret-ssid-token"
+
+        # Simulate received WS events with sensitive values inside payload
+        app._process_ws_frame(client.api, {
+            "name": "profile",
+            "status": 2000,
+            "msg": dict(client.api.profile.msg),
+        })
+
+        def send_always_4004(name, msg, request_id=""):
+            client.api.ws_sent.append((name, msg, request_id))
+            if isinstance(msg, dict) and request_id:
+                app._process_ws_frame(client.api, {
+                    "name": "user-settings",
+                    "request_id": request_id,
+                    "status": 4004,
+                    "msg": {"code": "not_found"},
+                })
+
+        client.api.send_websocket_request = send_always_4004
+        app._client = client
+
+        captured_logs: list = []
+
+        class _ListHandler(logging.Handler):
+            def emit(self, record):
+                captured_logs.append(self.format(record))
+
+        handler = _ListHandler()
+        app._diag_logger.addHandler(handler)
+        try:
+            confirmed, verified = app._detect_balance_mode(client, refresh=True, timeout_seconds=4.5)
+            self.assertEqual(confirmed, "UNVERIFIED")
+            self.assertFalse(verified)
+            self.assertIsNone(app._active_balance_id)
+
+            h = asyncio.run(app.health(mode=None, x_iq_mode="AUTO"))
+            self.assertTrue(h["authenticated"])
+            self.assertFalse(h["connected"])
+            self.assertEqual(h["mode"], "UNVERIFIED")
+            self.assertFalse(h["modeVerified"])
+            self.assertIsNone(h["accountId"])
+
+            md = h["modeDetection"]
+            self.assertIsInstance(md, dict)
+            self.assertEqual(
+                md["verificationFailureReason"],
+                "dual_wallet_selection_required",
+            )
+            self.assertIn("profile", md["wsTelemetry"]["eventsReceived"])
+            self.assertIn("user-settings", md["wsTelemetry"]["eventsReceived"])
+            self.assertIn("balance_type", md["profileDiag"]["profileKeys"])
+            self.assertIn("type", md["profileDiag"]["balanceItemKeys"])
+
+            # Strict redaction check on BOTH modeDetection AND emitted diagnostic logs
+            md_json = json.dumps(md)
+            logs_joined = "\n".join(captured_logs)
+            self.assertTrue(len(captured_logs) > 0, "Expected structured diagnostic logs to be emitted")
+            self.assertIn("wallet_verification_failed", logs_joined)
+            for forbidden in ("111001", "444004", "secret-user@example.com", "super-secret-ssid-token"):
+                self.assertNotIn(forbidden, md_json)
+                self.assertNotIn(forbidden, logs_joined)
+        finally:
+            app._diag_logger.removeHandler(handler)
+
+    def test_v2_user_settings_tried_before_v1_and_configs_dict_and_list_verify_active_wallet(self):
+        """get-user-settings v2.0 formats must be sent before legacy v1.0, parse both dict and list configs cleanly, and keep real orders disabled."""
+        saved_modules = {k: sys.modules.get(k) for k in ("iqoptionapi", "iqoptionapi.global_value", "iqoptionapi.constants")}
+        m_iq = ModuleType("iqoptionapi")
+        m_gv = ModuleType("iqoptionapi.global_value")
+        m_gv.balance_id = None
+        m_gv.check_websocket_if_connect = 1
+        m_gv.ssl_Mutual_exclusion = False
+        m_gv.ssl_Mutual_exclusion_write = False
+        m_const = ModuleType("iqoptionapi.constants")
+        m_const.ACTIVES = {"EURUSD": 1}
+        sys.modules["iqoptionapi"] = m_iq
+        sys.modules["iqoptionapi.global_value"] = m_gv
+        sys.modules["iqoptionapi.constants"] = m_const
+
+        try:
+            # Case 1: v2.0 body:{} returns dict-shaped msg.configs -> PRACTICE verified immediately before any v1.0 query
+            client_dict = self._make_dual_wallet_protocol_client(settings_balance_id=None)
+            client_dict.api.profile.msg["balance_type"] = 0
+            client_dict.api.profile.msg["balance_id"] = 111001
+
+            def send_v2_dict(name, msg, request_id=""):
+                client_dict.api.ws_sent.append((name, msg, request_id))
+                if not isinstance(msg, dict) or not request_id:
+                    return
+                if msg.get("name") == "get-user-settings" and msg.get("version") == "2.0" and msg.get("body") == {}:
+                    app._process_ws_frame(client_dict.api, {
+                        "name": "user-settings",
+                        "status": 2000,
+                        "request_id": request_id,
+                        "msg": {
+                            "configs": {
+                                "traderoom_gl_common": {
+                                    "version": 3,
+                                    "config": {"balanceId": 444004},
+                                }
+                            }
+                        },
+                    })
+                else:
+                    app._process_ws_frame(client_dict.api, {
+                        "name": "user-settings",
+                        "status": 4004,
+                        "request_id": request_id,
+                        "msg": {"code": "not_found"},
+                    })
+
+            client_dict.api.send_websocket_request = send_v2_dict
+            app._client = client_dict
+
+            confirmed, verified = app._detect_balance_mode(client_dict, refresh=True, timeout_seconds=4.5)
+            self.assertEqual(confirmed, "PRACTICE")
+            self.assertTrue(verified)
+            self.assertEqual(m_gv.balance_id, 444004)
+            self.assertEqual(len(client_dict.api.ws_sent), 1)
+            self.assertEqual(client_dict.api.ws_sent[0][1].get("version"), "2.0")
+            self.assertEqual(client_dict.api.ws_sent[0][1].get("body"), {})
+            self.assertEqual(client_dict.change_balance_calls, [])
+            self.assertFalse(any(m[1].get("name") in ("set-user-settings", "change_balance") for m in client_dict.api.ws_sent))
+
+            h1 = asyncio.run(app.health(mode=None, x_iq_mode="AUTO"))
+            self.assertFalse(h1["realTradingEnabled"])
+            self.assertEqual(h1["modeDetection"]["userSettingsMatchedQuery"], "all_user_settings_v2")
+            self.assertEqual(h1["modeDetection"]["userSettingsConfigsType"], "dict")
+            self.assertEqual(h1["modeDetection"]["userSettingsConfigsLen"], 1)
+            self.assertEqual(h1["modeDetection"]["userSettingsAttempts"][0]["configsType"], "dict")
+            self.assertEqual(h1["modeDetection"]["userSettingsAttempts"][0]["configsLen"], 1)
+
+            # Case 2: v2.0 body:{} returns empty configs, then v2.0 body:{configs:[...]} returns list with unrelated bucket + traderoom_gl_common -> REAL verified (and real orders still disabled)
+            client_list = self._make_dual_wallet_protocol_client(settings_balance_id=None)
+            client_list.api.profile.msg["balance_type"] = 0
+            client_list.api.profile.msg["balance_id"] = 444004
+            m_gv.balance_id = None
+
+            def send_v2_list(name, msg, request_id=""):
+                client_list.api.ws_sent.append((name, msg, request_id))
+                if not isinstance(msg, dict) or not request_id:
+                    return
+                if msg.get("name") == "get-user-settings" and msg.get("version") == "2.0":
+                    body = msg.get("body") or {}
+                    if body == {}:
+                        app._process_ws_frame(client_list.api, {
+                            "name": "user-settings",
+                            "status": 2000,
+                            "request_id": request_id,
+                            "msg": {"configs": {}},
+                        })
+                        return
+                    if isinstance(body.get("configs"), list):
+                        app._process_ws_frame(client_list.api, {
+                            "name": "user-settings",
+                            "status": 2000,
+                            "request_id": request_id,
+                            "msg": {
+                                "configs": [
+                                    {"name": "unrelated_panel", "version": 1, "config": {"balanceId": 444004}},
+                                    {"name": "traderoom_gl_common", "version": 3, "config": json.dumps({"balanceId": 111001})},
+                                ]
+                            },
+                        })
+                        return
+                app._process_ws_frame(client_list.api, {
+                    "name": "user-settings",
+                    "status": 4004,
+                    "request_id": request_id,
+                    "msg": {"code": "user settings not found"},
+                })
+
+            client_list.api.send_websocket_request = send_v2_list
+            app._client = client_list
+
+            confirmed2, verified2 = app._detect_balance_mode(client_list, refresh=True, timeout_seconds=4.5)
+            self.assertEqual(confirmed2, "REAL")
+            self.assertTrue(verified2)
+            self.assertEqual(m_gv.balance_id, 111001)
+            self.assertTrue(all(m[1].get("version") == "2.0" for m in client_list.api.ws_sent))
+            self.assertEqual(client_list.change_balance_calls, [])
+
+            h2 = asyncio.run(app.health(mode=None, x_iq_mode="AUTO"))
+            self.assertFalse(h2["realTradingEnabled"])
+            self.assertFalse(h2["orderExecutionSupported"])
+            self.assertEqual(h2["modeDetection"]["userSettingsMatchedQuery"], "traderoom_gl_common_configs_v2")
+            self.assertEqual(h2["modeDetection"]["userSettingsConfigsType"], "list")
+            self.assertEqual(h2["modeDetection"]["userSettingsConfigsLen"], 2)
+
+            with self.assertRaises(app.HTTPException) as ctx_v2_real:
+                app.place_order(
+                    app.OrderRequest(
+                        symbol="EURUSD",
+                        direction="CALL",
+                        amount=10.0,
+                        expirySeconds=60,
+                        expectedMode="REAL",
+                        idempotencyKey="v2-real-verified-1",
+                    ),
+                    x_connector_token=None,
+                )
+            self.assertEqual(ctx_v2_real.exception.status_code, 403)
+            self.assertEqual(client_list.buy_calls, [])
+        finally:
+            for k, v in saved_modules.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+    def test_v2_user_settings_empty_configs_fails_closed_with_sanitized_diag_and_sorted_profile_keys(self):
+        """Empty v2.0 configs on a dual-wallet account must fail closed as UNVERIFIED, report configsType/configsLen, query v2.0 before v1.0, and report all profile keys sorted."""
+        saved_modules = {k: sys.modules.get(k) for k in ("iqoptionapi", "iqoptionapi.global_value", "iqoptionapi.constants")}
+        m_iq = ModuleType("iqoptionapi")
+        m_gv = ModuleType("iqoptionapi.global_value")
+        m_gv.balance_id = 111001
+        m_gv.check_websocket_if_connect = 1
+        m_gv.ssl_Mutual_exclusion = False
+        m_gv.ssl_Mutual_exclusion_write = False
+        m_const = ModuleType("iqoptionapi.constants")
+        m_const.ACTIVES = {"EURUSD": 1}
+        sys.modules["iqoptionapi"] = m_iq
+        sys.modules["iqoptionapi.global_value"] = m_gv
+        sys.modules["iqoptionapi.constants"] = m_const
+
+        try:
+            client = self._make_dual_wallet_protocol_client(settings_balance_id=None)
+            # Populate >30 unsorted keys on profile.msg to ensure sorting happens over ALL keys without truncation
+            rich_profile = {f"attr_{i:02d}": i for i in range(32)}
+            rich_profile.update({
+                "z_tail_flag": False,
+                "balance_type": 0,
+                "balance_id": 111001,
+                "currency": "USD",
+                "balances": list(client.api.balances_raw["msg"]),
+            })
+            client.api.profile.msg = rich_profile
+
+            def send_v2_empty_v1_4004(name, msg, request_id=""):
+                client.api.ws_sent.append((name, msg, request_id))
+                if not isinstance(msg, dict) or not request_id:
+                    return
+                if msg.get("name") == "get-user-settings" and msg.get("version") == "2.0":
+                    app._process_ws_frame(client.api, {
+                        "name": "user-settings",
+                        "status": 2000,
+                        "request_id": request_id,
+                        "msg": {"configs": {}},
+                    })
+                else:
+                    app._process_ws_frame(client.api, {
+                        "name": "user-settings",
+                        "status": 4004,
+                        "request_id": request_id,
+                        "msg": {"code": "user settings not found"},
+                    })
+
+            client.api.send_websocket_request = send_v2_empty_v1_4004
+            app._client = client
+
+            confirmed, verified = app._detect_balance_mode(client, refresh=True, timeout_seconds=5.5)
+            self.assertEqual(confirmed, "UNVERIFIED")
+            self.assertFalse(verified)
+            self.assertIsNone(app._active_balance_id)
+            self.assertIsNone(m_gv.balance_id)
+            self.assertEqual(client.change_balance_calls, [])
+
+            # Verify every v2.0 request was sent before any v1.0 request
+            versions_sent = [
+                m[1].get("version")
+                for m in client.api.ws_sent
+                if isinstance(m[1], dict) and m[1].get("name") in ("get-user-settings", "get-settings", "user-settings.get-user-settings")
+            ]
+            self.assertIn("2.0", versions_sent)
+            self.assertIn("1.0", versions_sent)
+            last_v2_idx = max(i for i, v in enumerate(versions_sent) if v == "2.0")
+            first_v1_idx = min(i for i, v in enumerate(versions_sent) if v == "1.0")
+            self.assertLess(last_v2_idx, first_v1_idx)
+
+            h = asyncio.run(app.health(mode=None, x_iq_mode="AUTO"))
+            self.assertEqual(h["mode"], "UNVERIFIED")
+            self.assertFalse(h["modeVerified"])
+            self.assertFalse(h["realTradingEnabled"])
+            md = h["modeDetection"]
+            self.assertEqual(
+                md["verificationFailureReason"],
+                "dual_wallet_selection_required",
+            )
+            v2_attempts = [a for a in md["userSettingsAttempts"] if a.get("configsType") is not None]
+            self.assertTrue(len(v2_attempts) >= 1)
+            self.assertEqual(v2_attempts[0]["configsType"], "dict")
+            self.assertEqual(v2_attempts[0]["configsLen"], 0)
+            self.assertEqual(md["userSettingsConfigsType"], "dict")
+            self.assertEqual(md["userSettingsConfigsLen"], 0)
+
+            prof_keys = md["profileDiag"]["profileKeys"]
+            self.assertEqual(prof_keys, sorted(prof_keys))
+            self.assertIn("z_tail_flag", prof_keys)
+            self.assertIn("balance_id", prof_keys)
+            self.assertIn("balance_type", prof_keys)
+            self.assertEqual(len(prof_keys), len(rich_profile))
+
+            diag_json = json.dumps(md)
+            self.assertNotIn("111001", diag_json)
+            self.assertNotIn("444004", diag_json)
+
+            with self.assertRaises(app.HTTPException) as ctx_acc:
+                app.account(fresh=True, x_connector_token=None)
+            self.assertEqual(ctx_acc.exception.status_code, 409)
+
+            with self.assertRaises(app.HTTPException) as ctx_ord:
+                app.place_order(
+                    app.OrderRequest(
+                        symbol="EURUSD",
+                        direction="CALL",
+                        amount=10.0,
+                        expirySeconds=60,
+                        expectedMode="PRACTICE",
+                        idempotencyKey="empty-configs-block-1",
+                    ),
+                    x_connector_token=None,
+                )
+            self.assertEqual(ctx_ord.exception.status_code, 409)
+            self.assertEqual(client.buy_calls, [])
+        finally:
+            for k, v in saved_modules.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+    def test_user_settings_rejected_malformed_and_unrelated_configs_fail_closed(self):
+        """Rejected, malformed, empty, unrelated-bucket, or unknown-wallet responses must never verify an active wallet on dual-wallet accounts."""
+        known = {"111001", "444004"}
+        unreliable_payloads = [
+            # Rejected requests
+            {"name": "user-settings", "status": 4004, "msg": {"configs": {"traderoom_gl_common": {"config": {"balanceId": 444004}}}}},
+            {"name": "result", "status": 4000, "msg": {"success": False, "balanceId": 444004}},
+            {"name": "user-settings", "isSuccessful": False, "msg": {"configs": [{"name": "traderoom_gl_common", "config": {"balanceId": 444004}}]}},
+            # Empty configs
+            {"name": "user-settings", "status": 2000, "msg": {"configs": {}}},
+            {"name": "user-settings", "status": 2000, "msg": {"configs": []}},
+            {"name": "user-settings", "status": 2000, "msg": {"configs": None}},
+            # Malformed configs / values
+            {"name": "user-settings", "status": 2000, "msg": {"configs": 12345}},
+            {"name": "user-settings", "status": 2000, "msg": {"configs": "{corrupted-json"}},
+            {"name": "user-settings", "status": 2000, "msg": {"configs": ["bad-item", 444004]}},
+            {"name": "user-settings", "status": 2000, "msg": {"configs": {"traderoom_gl_common": {"config": {"balanceId": {"nested": 444004}}}}}},
+            {"name": "user-settings", "status": 2000, "msg": {"configs": {"traderoom_gl_common": {"config": {"balanceId": 0}}}}},
+            {"name": "user-settings", "status": 2000, "msg": {"configs": {"traderoom_gl_common": {"config": {"balanceId": -444004}}}}},
+            {"name": "user-settings", "status": 2000, "msg": {"configs": {"traderoom_gl_common": {"config": {"balanceId": True}}}}},
+            # Unrelated config bucket when traderoom configs are missing/empty
+            {"name": "user-settings", "status": 2000, "msg": {"configs": {"promo_banner": {"balanceId": 444004}}}},
+            {"name": "user-settings", "status": 2000, "msg": {"configs": [{"name": "promo_banner", "config": {"balanceId": 444004}}]}},
+            # Unknown balance ID not belonging to any account balance
+            {"name": "user-settings", "status": 2000, "msg": {"configs": {"traderoom_gl_common": {"config": {"balanceId": 999999}}}}},
+        ]
+        for payload in unreliable_payloads:
+            self.assertIsNone(
+                app._extract_balance_id_from_user_settings(payload, known_balance_ids=known),
+                f"Expected None for unreliable payload: {payload!r}",
+            )
+
+        # End-to-end verification check with malformed & rejected responses on dual-wallet account
+        client = self._make_dual_wallet_protocol_client(settings_balance_id=None)
+        client.api.profile.msg["balance_type"] = 0
+        client.api.profile.msg["balance_id"] = 111001
+
+        def send_malformed_and_rejected(name, msg, request_id=""):
+            client.api.ws_sent.append((name, msg, request_id))
+            if not isinstance(msg, dict) or not request_id:
+                return
+            if msg.get("version") == "2.0" and msg.get("body") == {}:
+                app._process_ws_frame(client.api, {
+                    "name": "user-settings",
+                    "status": 2000,
+                    "request_id": request_id,
+                    "msg": {"configs": "{corrupted-json"},
+                })
+            elif msg.get("version") == "2.0":
+                app._process_ws_frame(client.api, {
+                    "name": "user-settings",
+                    "status": 2000,
+                    "request_id": request_id,
+                    "msg": {"configs": []},
+                })
+            else:
+                app._process_ws_frame(client.api, {
+                    "name": "user-settings",
+                    "status": 4004,
+                    "request_id": request_id,
+                    "msg": {"code": "rejected"},
+                })
+
+        client.api.send_websocket_request = send_malformed_and_rejected
+        app._client = client
+
+        confirmed, verified = app._detect_balance_mode(client, refresh=True, timeout_seconds=5.5)
+        self.assertEqual(confirmed, "UNVERIFIED")
+        self.assertFalse(verified)
+        self.assertIsNone(app._active_balance_id)
+        self.assertFalse(app._mode_verified)
+        self.assertEqual(client.change_balance_calls, [])
+
+        h = asyncio.run(app.health(mode=None, x_iq_mode="AUTO"))
+        self.assertFalse(h["realTradingEnabled"])
+        self.assertEqual(h["mode"], "UNVERIFIED")
+        self.assertEqual(h["modeDetection"]["userSettingsAttempts"][0]["configsType"], "str")
+        self.assertEqual(h["modeDetection"]["userSettingsAttempts"][1]["configsType"], "list")
+        self.assertEqual(h["modeDetection"]["userSettingsAttempts"][1]["configsLen"], 0)
+
+    def test_sanitized_config_entries_probes_and_front_frame_telemetry_never_leak_values(self):
+        """All 7 configs entries, v6-10/alt-namespace probes, and front frames record strictly structural key metadata with zero sensitive value leakage."""
+        saved_modules = {k: sys.modules.get(k) for k in ("iqoptionapi", "iqoptionapi.global_value", "iqoptionapi.constants")}
+        m_iq = ModuleType("iqoptionapi")
+        m_gv = ModuleType("iqoptionapi.global_value")
+        m_gv.balance_id = None
+        m_gv.check_websocket_if_connect = 1
+        m_gv.ssl_Mutual_exclusion = False
+        m_gv.ssl_Mutual_exclusion_write = False
+        m_const = ModuleType("iqoptionapi.constants")
+        m_const.ACTIVES = {"EURUSD": 1}
+        sys.modules["iqoptionapi"] = m_iq
+        sys.modules["iqoptionapi.global_value"] = m_gv
+        sys.modules["iqoptionapi.constants"] = m_const
+
+        try:
+            client = self._make_dual_wallet_protocol_client(settings_balance_id=None)
+            client.api.profile.msg["balance_type"] = 0
+            client.api.profile.msg["balance_id"] = 111001
+
+            # Push a front WS frame containing both structural keys and sensitive values (including numeric balance ID as key)
+            app._process_ws_frame(client.api, {
+                "name": "front",
+                "status": 2000,
+                "msg": {
+                    "email": "secret-user@example.com",
+                    "ssid": "secret-ssid-xyz",
+                    "token": "secret-token-abc",
+                    "111001": {"enabled": True},
+                    "platformMode": "candles-secret-val",
+                },
+            })
+
+            def send_seven_entries_and_probe(name, msg, request_id=""):
+                client.api.ws_sent.append((name, msg, request_id))
+                if not isinstance(msg, dict) or not request_id:
+                    return
+                body = msg.get("body") or {}
+                cfgs_req = body.get("configs")
+                if msg.get("version") == "2.0" and isinstance(cfgs_req, list) and len(cfgs_req) == 7:
+                    app._process_ws_frame(client.api, {
+                        "name": "user-settings",
+                        "status": 2000,
+                        "request_id": request_id,
+                        "msg": {
+                            "configs": [
+                                {"name": "mobile_common", "version": 1, "config": {"pushToken": "secret-token-abc"}},
+                                {"name": "traderoom_common", "version": 1, "config": json.dumps({"layout": {"theme": "dark-secret-val"}})},
+                                {"name": "traderoom_gl_common", "version": 1, "config": {}},
+                                {"name": "traderoom_gl_common", "version": 2, "config": {"chart": {"type": "candles-secret-val"}}},
+                                {"name": "traderoom_gl_common", "version": 3, "config": json.dumps({"ui": {"panel": "open-secret"}, "walletHint": "444004"})},
+                                {"name": "traderoom_gl_common", "version": 4, "error": "secret-ssid-xyz"},
+                                {"name": "traderoom_gl_common", "version": 5, "data": {"email": "secret-user@example.com"}},
+                            ]
+                        },
+                    })
+                elif msg.get("version") == "2.0" and isinstance(cfgs_req, list):
+                    app._process_ws_frame(client.api, {
+                        "name": "user-settings",
+                        "status": 2000,
+                        "request_id": request_id,
+                        "msg": {"configs": []},
+                    })
+                else:
+                    app._process_ws_frame(client.api, {
+                        "name": "user-settings",
+                        "status": 4004,
+                        "request_id": request_id,
+                        "msg": {"code": "not_found"},
+                    })
+
+            client.api.send_websocket_request = send_seven_entries_and_probe
+            app._client = client
+
+            captured_logs: list = []
+
+            class _CaptureHandler(logging.Handler):
+                def emit(self, record):
+                    captured_logs.append(self.format(record))
+
+            handler = _CaptureHandler()
+            app._diag_logger.addHandler(handler)
+            try:
+                confirmed, verified = app._detect_balance_mode(client, refresh=True, timeout_seconds=5.5)
+                self.assertEqual(confirmed, "UNVERIFIED")
+                self.assertFalse(verified)
+                self.assertEqual(client.change_balance_calls, [])
+
+                h = asyncio.run(app.health(mode=None, x_iq_mode="AUTO"))
+                self.assertFalse(h["realTradingEnabled"])
+                self.assertEqual(h["mode"], "UNVERIFIED")
+                md = h["modeDetection"]
+
+                # Ensure v6-10 and alt-namespace probes were dispatched read-only in v2.0 before v1.0
+                v2_bodies = [m[1].get("body") for m in client.api.ws_sent if m[1].get("version") == "2.0"]
+                self.assertTrue(any(
+                    isinstance(b.get("configs"), list) and any(c.get("version") == 10 for c in b["configs"])
+                    for b in v2_bodies if isinstance(b, dict)
+                ))
+                self.assertTrue(any(
+                    isinstance(b.get("configs"), list) and any(c.get("name") == "traderoom_gl" for c in b["configs"])
+                    for b in v2_bodies if isinstance(b, dict)
+                ))
+
+                # Per-entry diagnostics cover all 7 distinct entries
+                entries = md["userSettingsConfigEntries"]
+                self.assertEqual(len(entries), 7)
+                entry_pairs = {(e["name"], e["version"]) for e in entries}
+                for expected_pair in (
+                    ("mobile_common", 1),
+                    ("traderoom_common", 1),
+                    ("traderoom_gl_common", 1),
+                    ("traderoom_gl_common", 2),
+                    ("traderoom_gl_common", 3),
+                    ("traderoom_gl_common", 4),
+                    ("traderoom_gl_common", 5),
+                ):
+                    self.assertIn(expected_pair, entry_pairs)
+
+                v3_entry = next(e for e in entries if e["name"] == "traderoom_gl_common" and e["version"] == 3)
+                self.assertEqual(v3_entry["configType"], "str")
+                self.assertEqual(v3_entry["parsedType"], "dict")
+                self.assertIn("ui.panel", v3_entry["nestedKeys"])
+                self.assertIn("walletHint", v3_entry["nestedKeys"])
+                self.assertEqual(v3_entry["entryKeys"], ["config", "name", "version"])
+
+                # Front-frame key telemetry recorded safely with numeric ID masking
+                ws_tel = md["wsTelemetry"]
+                self.assertTrue(ws_tel["hasFrontFrame"])
+                self.assertEqual(ws_tel["frontMsgType"], "dict")
+                self.assertIn("platformMode", ws_tel["frontKeys"])
+                self.assertIn("<numeric_id>", ws_tel["frontKeys"])
+
+                # Strict redaction across health, modeDetection, and logs
+                health_json = json.dumps(h)
+                logs_joined = "\n".join(captured_logs)
+                for forbidden in (
+                    "111001",
+                    "444004",
+                    "secret-user@example.com",
+                    "secret-ssid-xyz",
+                    "secret-token-abc",
+                    "dark-secret-val",
+                    "candles-secret-val",
+                    "open-secret",
+                ):
+                    self.assertNotIn(forbidden, health_json)
+                    self.assertNotIn(forbidden, logs_joined)
+            finally:
+                app._diag_logger.removeHandler(handler)
+        finally:
+            for k, v in saved_modules.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+    def test_alternate_wallet_id_and_unique_explicit_mode_signals(self):
+        """Alternate wallet IDs must match known balances; explicit REAL/PRACTICE modes verify ONLY when unique and conflict-free."""
+        balances = [
+            {"id": 111001, "type": 1, "currency": "USD", "amount": 250.0},
+            {"id": 444004, "type": 4, "currency": "USD", "amount": 10000.0},
+        ]
+        known = {"111001", "444004"}
+
+        # Valid alternate wallet ID keys
+        for key_name in ("walletId", "activeAccountId", "selectedWalletId"):
+            payload = {
+                "name": "user-settings",
+                "status": 2000,
+                "msg": {"configs": [{"name": "traderoom_gl_common", "version": 3, "config": {key_name: 444004}}]},
+            }
+            bid, src, conflict = app._extract_wallet_signal_from_user_settings(payload, balances=balances, known_balance_ids=known)
+            self.assertEqual(bid, 444004)
+            self.assertEqual(src, "wallet_id")
+            self.assertIsNone(conflict)
+
+        # Nested activeWallet object matching known balance ID
+        nested_wallet_payload = {
+            "name": "user-settings",
+            "status": 2000,
+            "msg": {"configs": {"traderoom_gl_common": {"config": {"activeWallet": {"id": 111001}}}}},
+        }
+        bid, src, conflict = app._extract_wallet_signal_from_user_settings(nested_wallet_payload, balances=balances, known_balance_ids=known)
+        self.assertEqual(bid, 111001)
+        self.assertEqual(src, "wallet_id")
+        self.assertIsNone(conflict)
+
+        # Unknown wallet ID is rejected even when no other signal is present
+        unknown_payload = {
+            "name": "user-settings",
+            "status": 2000,
+            "msg": {"configs": [{"name": "traderoom_gl_common", "version": 3, "config": {"walletId": 999999}}]},
+        }
+        bid, src, conflict = app._extract_wallet_signal_from_user_settings(unknown_payload, balances=balances, known_balance_ids=known)
+        self.assertIsNone(bid)
+        self.assertEqual(conflict, "unknown_wallet_id")
+
+        # Unique explicit REAL/PRACTICE mode fields resolve cleanly when unambiguous
+        for mode_payload, expected_id in [
+            ({"name": "user-settings", "status": 2000, "msg": {"configs": [{"name": "traderoom_gl_common", "version": 3, "config": {"accountType": "PRACTICE"}}]}}, 444004),
+            ({"name": "user-settings", "status": 2000, "msg": {"configs": [{"name": "traderoom_common", "version": 1, "config": {"walletType": 1}}]}}, 111001),
+            ({"name": "user-settings", "status": 2000, "msg": {"configs": [{"name": "traderoom_gl_common", "version": 5, "config": {"balanceMode": "demo"}}]}}, 444004),
+        ]:
+            bid, src, conflict = app._extract_wallet_signal_from_user_settings(mode_payload, balances=balances, known_balance_ids=known)
+            self.assertEqual(bid, expected_id)
+            self.assertEqual(src, "explicit_mode")
+            self.assertIsNone(conflict)
+
+        # When TWO PRACTICE wallets exist, explicit PRACTICE mode does NOT uniquely identify one wallet -> fail closed
+        multi_practice_balances = [
+            {"id": 111001, "type": 1, "currency": "USD", "amount": 250.0},
+            {"id": 444004, "type": 4, "currency": "USD", "amount": 10000.0},
+            {"id": 444005, "type": 4, "currency": "EUR", "amount": 10000.0},
+        ]
+        ambiguous_mode_payload = {
+            "name": "user-settings",
+            "status": 2000,
+            "msg": {"configs": [{"name": "traderoom_gl_common", "version": 3, "config": {"accountType": "PRACTICE"}}]},
+        }
+        bid, src, conflict = app._extract_wallet_signal_from_user_settings(
+            ambiguous_mode_payload,
+            balances=multi_practice_balances,
+            known_balance_ids={"111001", "444004", "444005"},
+        )
+        self.assertIsNone(bid)
+        self.assertEqual(conflict, "mode_ambiguous_multiple_wallets")
+
+        # Non-wallet UI mode strings / balance_type:0 / False never match as wallet mode
+        for non_signal in ({"balanceType": 0}, {"mode": "dark"}, {"accountMode": "0"}, {"mode": False}):
+            p = {"name": "user-settings", "status": 2000, "msg": {"configs": [{"name": "traderoom_gl_common", "version": 3, "config": non_signal}]}}
+            bid, src, conflict = app._extract_wallet_signal_from_user_settings(p, balances=balances, known_balance_ids=known)
+            self.assertIsNone(bid)
+            self.assertIsNone(src)
+            self.assertIsNone(conflict)
+
+    def test_conflicting_wallet_signals_fail_closed_unverified_with_real_trading_disabled(self):
+        """Conflicting wallet IDs, conflicting modes, or ID/mode mismatches fail closed as UNVERIFIED with realTradingEnabled=False."""
+        balances = [
+            {"id": 111001, "type": 1, "currency": "USD", "amount": 250.0},
+            {"id": 444004, "type": 4, "currency": "USD", "amount": 10000.0},
+        ]
+        known = {"111001", "444004"}
+
+        conflict_cases = [
+            (
+                {
+                    "name": "user-settings",
+                    "status": 2000,
+                    "msg": {
+                        "configs": [
+                            {"name": "traderoom_gl_common", "version": 3, "config": {"balanceId": 111001}},
+                            {"name": "traderoom_common", "version": 1, "config": {"balanceId": 444004}},
+                        ]
+                    },
+                },
+                "conflicting_wallet_ids",
+            ),
+            (
+                {
+                    "name": "user-settings",
+                    "status": 2000,
+                    "msg": {"configs": [{"name": "traderoom_gl_common", "version": 3, "config": {"balanceId": 111001, "accountType": "PRACTICE"}}]},
+                },
+                "conflicting_id_and_mode",
+            ),
+            (
+                {
+                    "name": "user-settings",
+                    "status": 2000,
+                    "msg": {"configs": [{"name": "traderoom_gl_common", "version": 3, "config": {"accountType": "REAL", "walletType": "PRACTICE"}}]},
+                },
+                "conflicting_account_modes",
+            ),
+            (
+                {
+                    "name": "user-settings",
+                    "status": 2000,
+                    "msg": {"configs": [{"name": "traderoom_gl_common", "version": 3, "config": {"balanceId": 999999, "accountType": "PRACTICE"}}]},
+                },
+                "unknown_wallet_id",
+            ),
+        ]
+        for payload, expected_conflict in conflict_cases:
+            bid, src, conflict = app._extract_wallet_signal_from_user_settings(payload, balances=balances, known_balance_ids=known)
+            self.assertIsNone(bid)
+            self.assertIsNone(src)
+            self.assertEqual(conflict, expected_conflict)
+
+        # End-to-end check on _detect_balance_mode with conflicting signals
+        saved_modules = {k: sys.modules.get(k) for k in ("iqoptionapi", "iqoptionapi.global_value", "iqoptionapi.constants")}
+        m_iq = ModuleType("iqoptionapi")
+        m_gv = ModuleType("iqoptionapi.global_value")
+        m_gv.balance_id = 111001
+        m_gv.check_websocket_if_connect = 1
+        m_gv.ssl_Mutual_exclusion = False
+        m_gv.ssl_Mutual_exclusion_write = False
+        m_const = ModuleType("iqoptionapi.constants")
+        m_const.ACTIVES = {"EURUSD": 1}
+        sys.modules["iqoptionapi"] = m_iq
+        sys.modules["iqoptionapi.global_value"] = m_gv
+        sys.modules["iqoptionapi.constants"] = m_const
+
+        try:
+            client = self._make_dual_wallet_protocol_client(settings_balance_id=None)
+            client.api.profile.msg["balance_type"] = 0
+            client.api.profile.msg["balance_id"] = 111001
+
+            def send_conflicting(name, msg, request_id=""):
+                client.api.ws_sent.append((name, msg, request_id))
+                if not isinstance(msg, dict) or not request_id:
+                    return
+                app._process_ws_frame(client.api, {
+                    "name": "user-settings",
+                    "status": 2000,
+                    "request_id": request_id,
+                    "msg": {
+                        "configs": [
+                            {"name": "traderoom_gl_common", "version": 3, "config": {"balanceId": 111001, "accountType": "PRACTICE"}},
+                        ]
+                    },
+                })
+
+            client.api.send_websocket_request = send_conflicting
+            app._client = client
+
+            confirmed, verified = app._detect_balance_mode(client, refresh=True, timeout_seconds=4.5)
+            self.assertEqual(confirmed, "UNVERIFIED")
+            self.assertFalse(verified)
+            self.assertIsNone(app._active_balance_id)
+            self.assertIsNone(m_gv.balance_id)
+            self.assertEqual(client.change_balance_calls, [])
+            self.assertFalse(any(m[1].get("name") in ("set-user-settings", "change_balance") for m in client.api.ws_sent))
+
+            h = asyncio.run(app.health(mode=None, x_iq_mode="AUTO"))
+            self.assertFalse(h["realTradingEnabled"])
+            self.assertEqual(h["mode"], "UNVERIFIED")
+            self.assertEqual(h["modeDetection"]["verificationFailureReason"], "user_settings_conflicting_wallet_signals")
+            self.assertEqual(h["modeDetection"]["userSettingsConflictReason"], "conflicting_id_and_mode")
+            h_json = json.dumps(h)
+            self.assertNotIn("111001", h_json)
+            self.assertNotIn("444004", h_json)
+        finally:
+            for k, v in saved_modules.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+    def test_companion_observation_verifies_dual_wallet_expires_and_yields_to_broker_ws(self):
+        """Paired companion observation binds PRACTICE or REAL strictly against broker balances without guessing, expires fail-closed, clears on non-IQ or disconnect, and yields immediately to broker WS."""
+        saved_modules = {k: sys.modules.get(k) for k in ("iqoptionapi", "iqoptionapi.global_value", "iqoptionapi.constants")}
+        m_iq = ModuleType("iqoptionapi")
+        m_gv = ModuleType("iqoptionapi.global_value")
+        m_gv.balance_id = None
+        m_gv.check_websocket_if_connect = 1
+        m_gv.ssl_Mutual_exclusion = False
+        m_gv.ssl_Mutual_exclusion_write = False
+        m_const = ModuleType("iqoptionapi.constants")
+        m_const.ACTIVES = {"EURUSD": 1}
+        sys.modules["iqoptionapi"] = m_iq
+        sys.modules["iqoptionapi.global_value"] = m_gv
+        sys.modules["iqoptionapi.constants"] = m_const
+
+        try:
+            client = self._make_dual_wallet_protocol_client(settings_balance_id=None)
+            client.api.profile.msg["balance_type"] = 0
+            client.api.profile.msg["balance_id"] = 111001
+            app._client = client
+
+            # Without explicit selection or broker user-settings, dual-wallet session fails closed as UNVERIFIED
+            mode0, ok0 = app._detect_balance_mode(client, refresh=True)
+            self.assertEqual(mode0, "UNVERIFIED")
+            self.assertFalse(ok0)
+
+            # Companion observation is strictly optional telemetry and NEVER verifies dual-wallet mode or overrides selection
+            obs_prac = app.companion_observation_route(
+                app.CompanionObservationBody(
+                    active=True,
+                    appPackage="com.iqoption",
+                    mode="PRACTICE",
+                    detectedBalance=9850.5,
+                    detectedCurrency="USD",
+                    ttlSeconds=45.0,
+                ),
+                x_connector_token=None,
+            )
+            self.assertTrue(obs_prac["accepted"])
+            self.assertTrue(obs_prac["optionalTelemetryOnly"])
+            h_still_unverified = asyncio.run(app.health(mode=None, x_iq_mode="AUTO"))
+            self.assertFalse(h_still_unverified["connected"])
+            self.assertEqual(h_still_unverified["mode"], "UNVERIFIED")
+            self.assertFalse(h_still_unverified["modeVerified"])
+            self.assertFalse(h_still_unverified["companionVerified"])
+            self.assertTrue(h_still_unverified["walletSelectionRequired"])
+
+            # GET /wallets lists available wallets so user can explicitly choose PRACTICE
+            wallets_res = app.list_wallets_route(x_connector_token=None)
+            self.assertTrue(wallets_res["walletSelectionRequired"])
+            self.assertEqual(len(wallets_res["availableWallets"]), 2)
+
+            # Explicit PRACTICE selection via POST /select-wallet verifies PRACTICE without Companion and without change_balance()
+            sel_prac = app.select_wallet_route(
+                app.SelectWalletBody(balanceId="444004", mode="PRACTICE"),
+                x_connector_token=None,
+            )
+            self.assertTrue(sel_prac["connected"])
+            self.assertEqual(sel_prac["mode"], "PRACTICE")
+            self.assertEqual(sel_prac["accountId"], "444004")
+            self.assertFalse(sel_prac["realTradingEnabled"])
+            self.assertTrue(sel_prac["orderExecutionSupported"])
+            self.assertEqual(m_gv.balance_id, 444004)
+            self.assertEqual(client.change_balance_calls, [])
+
+            # Order executes against explicitly selected PRACTICE wallet 444004
+            ord_prac = app.place_order(
+                app.OrderRequest(
+                    symbol="EURUSD",
+                    direction="CALL",
+                    amount=10.0,
+                    expirySeconds=60,
+                    expectedMode="PRACTICE",
+                    idempotencyKey="direct-prac-1",
+                ),
+                x_connector_token=None,
+            )
+            self.assertTrue(ord_prac["accepted"])
+            self.assertEqual(client.buy_calls[-1][4], 444004)
+
+            # Selecting REAL wallet via /select-wallet is blocked HTTP 403 unconditionally
+            with self.assertRaises(app.HTTPException) as ctx_real_sel:
+                app.select_wallet_route(
+                    app.SelectWalletBody(balanceId="111001", mode="REAL"),
+                    x_connector_token=None,
+                )
+            self.assertEqual(ctx_real_sel.exception.status_code, 403)
+        finally:
+            app._user_selected_balance_id = None
+            app._user_selected_mode = None
+            app._user_selected_at = 0.0
+            for k, v in saved_modules.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+    def test_multi_practice_selection_ambiguity_and_disconnect_clears_wallet_selection(self):
+        """Multi-PRACTICE accounts require explicit balanceId, block REAL selection even with env var, and clear state on disconnect."""
+        saved_modules = {k: sys.modules.get(k) for k in ("iqoptionapi", "iqoptionapi.global_value")}
+        m_iq = ModuleType("iqoptionapi")
+        m_gv = ModuleType("iqoptionapi.global_value")
+        m_gv.balance_id = None
+        m_gv.check_websocket_if_connect = 1
+        m_gv.ssl_Mutual_exclusion = False
+        m_gv.ssl_Mutual_exclusion_write = False
+        sys.modules["iqoptionapi"] = m_iq
+        sys.modules["iqoptionapi.global_value"] = m_gv
+        prev_real_enabled = os.environ.get("IQ_REAL_TRADING_ENABLED")
+        try:
+            client = self._make_dual_wallet_protocol_client(settings_balance_id=None)
+            multi_balances = [
+                {"id": 111001, "type": 1, "amount": 250.0, "currency": "USD"},
+                {"id": 444004, "type": 4, "amount": 10000.0, "currency": "USD"},
+                {"id": 444005, "type": 4, "amount": 2500.0, "currency": "EUR"},
+            ]
+            client.api.balances_raw = {"msg": list(multi_balances)}
+            client.api.profile.msg["balances"] = list(multi_balances)
+            client.api.get_balances = lambda: setattr(client.api, "balances_raw", {"msg": list(multi_balances)})
+            app._client = client
+
+            # Selecting REAL via connect body returns HTTP 403 unconditionally
+            os.environ["IQ_REAL_TRADING_ENABLED"] = "true"
+            with self.assertRaises(app.HTTPException) as ctx_connect_real:
+                app.connect_route(
+                    body=app.ConnectBody(selectedMode="REAL", selectedWalletId="111001"),
+                    x_connector_token=None,
+                )
+            self.assertEqual(ctx_connect_real.exception.status_code, 403)
+
+            # Calling /select-wallet without balanceId when multiple PRACTICE wallets exist returns HTTP 409
+            with self.assertRaises(app.HTTPException) as ctx_ambig:
+                app.select_wallet_route(
+                    body=app.SelectWalletBody(mode="PRACTICE", balanceId=None),
+                    x_connector_token=None,
+                )
+            self.assertEqual(ctx_ambig.exception.status_code, 409)
+
+            # Calling /select-wallet with exact second PRACTICE wallet 444005 verifies EUR 2500.0 cleanly
+            sel2 = app.select_wallet_route(
+                body=app.SelectWalletBody(mode="PRACTICE", balanceId="444005"),
+                x_connector_token=None,
+            )
+            self.assertTrue(sel2["connected"])
+            self.assertEqual(sel2["accountId"], "444005")
+            self.assertEqual(sel2["currency"], "EUR")
+            self.assertEqual(sel2["balance"], 2500.0)
+            self.assertFalse(sel2["realTradingEnabled"])
+
+            # Disconnect clears user-selected wallet fields
+            app.disconnect(x_connector_token=None)
+            self.assertIsNone(app._user_selected_balance_id)
+            self.assertIsNone(app._user_selected_mode)
+        finally:
+            if prev_real_enabled is None:
+                os.environ.pop("IQ_REAL_TRADING_ENABLED", None)
+            else:
+                os.environ["IQ_REAL_TRADING_ENABLED"] = prev_real_enabled
+            app._user_selected_balance_id = None
+            app._user_selected_mode = None
+            app._user_selected_at = 0.0
+            app._client = None
+            for k, v in saved_modules.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+    def test_positions_and_history_strictly_isolated_by_active_wallet_and_balance_id(self):
+        """Open positions and trade history from PRACTICE must NEVER leak into REAL (and vice versa)."""
+        saved_modules = {k: sys.modules.get(k) for k in ("iqoptionapi", "iqoptionapi.global_value", "iqoptionapi.constants")}
+        m_iq = ModuleType("iqoptionapi")
+        m_gv = ModuleType("iqoptionapi.global_value")
+        m_gv.balance_id = None
+        m_gv.check_websocket_if_connect = 1
+        m_gv.ssl_Mutual_exclusion = False
+        m_gv.ssl_Mutual_exclusion_write = False
+        m_const = ModuleType("iqoptionapi.constants")
+        m_const.ACTIVES = {"EURUSD": 1}
+        sys.modules["iqoptionapi"] = m_iq
+        sys.modules["iqoptionapi.global_value"] = m_gv
+        sys.modules["iqoptionapi.constants"] = m_const
+
+        try:
+            client = self._make_dual_wallet_protocol_client(settings_balance_id=444004)
+            client.get_positions = lambda opt_type: (True, {
+                "positions": [
+                    {"id": "prac-pos-1", "active": "EURUSD", "balance_id": 444004, "balance_type": 4, "invest": 20.0},
+                    {"id": "real-pos-1", "active": "GBPUSD", "balance_id": 111001, "balance_type": 1, "invest": 10.0},
+                ]
+            })
+            client.get_optioninfo_v2 = lambda limit=25: (True, {
+                "msg": {
+                    "closed_options": [
+                        {"id": 9001, "active": "EURUSD", "balance_id": 444004, "balance_type": 4, "amount": 20.0, "win_amount": 36.0, "close_time": 1700000100},
+                        {"id": 9002, "active": "GBPUSD", "balance_id": 111001, "balance_type": 1, "amount": 10.0, "win_amount": 18.0, "close_time": 1700000200},
+                    ]
+                }
+            })
+            app._client = client
+
+            # Verified PRACTICE tracks an order in PRACTICE wallet 444004
+            app._detect_balance_mode(client, refresh=True)
+            app.place_order(
+                app.OrderRequest(
+                    symbol="EURUSD",
+                    direction="CALL",
+                    amount=15.0,
+                    expirySeconds=60,
+                    expectedMode="PRACTICE",
+                    idempotencyKey="iso-prac-1",
+                ),
+                x_connector_token=None,
+            )
+
+            pos_prac = app.positions(x_connector_token=None)
+            prac_tickets = {str(p.get("ticket")) for p in pos_prac["positions"]}
+            self.assertIn("prac-pos-1", prac_tickets)
+            self.assertIn("88001", prac_tickets)
+            self.assertNotIn("real-pos-1", prac_tickets)
+
+            hist_prac = app.history(x_connector_token=None)
+            prac_hist_ids = {str(t.get("id")) for t in hist_prac["trades"]}
+            self.assertIn("9001", prac_hist_ids)
+            self.assertNotIn("9002", prac_hist_ids)
+
+            # Switch active wallet to REAL (111001) -> PRACTICE tracked order and PRACTICE broker history MUST NOT appear
+            client.api.settings_balance_id = 111001
+            client.api._nt_user_settings_balance_id = 111001
+            client.api._nt_user_settings_source = "user-settings-changed"
+            client.api._nt_user_settings_at = time.time() + 1.0
+
+            pos_real = app.positions(x_connector_token=None)
+            real_tickets = {str(p.get("ticket")) for p in pos_real["positions"]}
+            self.assertEqual(pos_real["mode"], "REAL")
+            self.assertIn("real-pos-1", real_tickets)
+            self.assertNotIn("prac-pos-1", real_tickets)
+            self.assertNotIn("88001", real_tickets)
+
+            hist_real = app.history(x_connector_token=None)
+            real_hist_ids = {str(t.get("id")) for t in hist_real["trades"]}
+            self.assertEqual(hist_real["mode"], "REAL")
+            self.assertIn("9002", real_hist_ids)
+            self.assertNotIn("9001", real_hist_ids)
+            self.assertNotIn("88001", real_hist_ids)
+        finally:
+            for k, v in saved_modules.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+
+class TestConnectAttemptDiagnostics(unittest.TestCase):
+    def setUp(self):
+        app._client = None
+        app._session_generation = 0
+        app._inflight_connect = None
+        app._busy_operation = None
+        app._last_connect_stage = None
+        app._last_connect_duration_ms = None
+        app._requested_mode = "AUTO"
+        app._confirmed_mode = "UNVERIFIED"
+        app._mode_verified = False
+        app._broker_wallet_confirmed = False
+        app._active_balance_id = None
+        app._mode_detection_diag = None
+        app._last_error = None
+        app._connected_at = None
+        app._active_ws_url = None
+        app._active_ws_via_proxy = False
+        app._last_ws_diagnostics = None
+        app._reset_connect_attempt_state()
+        self._prev_env = {
+            k: os.environ.get(k)
+            for k in ("IQ_EMAIL", "IQ_PASSWORD", "IQ_CONNECTOR_TOKEN")
+        }
+
+    def tearDown(self):
+        for k, v in self._prev_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        app._client = None
+        app._inflight_connect = None
+        app._reset_connect_attempt_state()
+
+    def _capture_diag_logs(self):
+        captured: list = []
+
+        class _CaptureHandler(logging.Handler):
+            def emit(self, record):
+                captured.append(self.format(record))
+
+        h = _CaptureHandler()
+        app._diag_logger.addHandler(h)
+        return captured, h
+
+    def test_health_before_any_connect_reports_never_attempted(self):
+        h = asyncio.run(app.health(mode=None, x_iq_mode="AUTO"))
+        self.assertFalse(h["authenticated"])
+        self.assertFalse(h["connected"])
+        self.assertEqual(h["connectRequestCount"], 0)
+        attempt = h["lastConnectAttempt"]
+        self.assertIsInstance(attempt, dict)
+        self.assertEqual(attempt["outcome"], "never_attempted")
+        self.assertEqual(attempt["attemptId"], 0)
+        self.assertIsNone(attempt["failureReason"])
+        self.assertEqual(attempt["stageHistory"], [])
+
+    def test_connect_route_token_rejection_recorded_in_health_and_logs_without_leaking_token(self):
+        os.environ["IQ_CONNECTOR_TOKEN"] = "real-secret-token-xyz"
+        logs, handler = self._capture_diag_logs()
+        try:
+            body = app.ConnectBody(email="trader@example.com", password="super-secret-password")
+            with self.assertRaises(app.HTTPException) as ctx:
+                app.connect_route(
+                    body=body,
+                    mode=None,
+                    x_iq_mode="AUTO",
+                    x_connector_token="wrong-secret-token-abc",
+                )
+            self.assertEqual(ctx.exception.status_code, 401)
+
+            h = asyncio.run(app.health(mode=None, x_iq_mode="AUTO"))
+            self.assertFalse(h["authenticated"])
+            self.assertFalse(h["connected"])
+            self.assertEqual(h["connectRequestCount"], 1)
+            attempt = h["lastConnectAttempt"]
+            self.assertEqual(attempt["outcome"], "token_rejected")
+            self.assertEqual(attempt["stage"], "token_check")
+            self.assertIn("401", attempt["failureReason"])
+            self.assertIsNotNone(attempt["attemptedAt"])
+            self.assertIsNotNone(attempt["completedAt"])
+
+            logs_joined = "\n".join(logs)
+            health_json = json.dumps(h)
+            self.assertIn("connect_request_received", logs_joined)
+            self.assertIn("connect_token_rejected", logs_joined)
+            for secret in (
+                "real-secret-token-xyz",
+                "wrong-secret-token-abc",
+                "trader@example.com",
+                "super-secret-password",
+            ):
+                self.assertNotIn(secret, logs_joined)
+                self.assertNotIn(secret, health_json)
+        finally:
+            app._diag_logger.removeHandler(handler)
+
+    def test_connect_route_missing_credentials_recorded_in_health_and_logs(self):
+        os.environ.pop("IQ_EMAIL", None)
+        os.environ.pop("IQ_PASSWORD", None)
+        os.environ.pop("IQ_CONNECTOR_TOKEN", None)
+        logs, handler = self._capture_diag_logs()
+        try:
+            with self.assertRaises(app.HTTPException) as ctx:
+                app.connect_route(body=app.ConnectBody(), mode=None, x_iq_mode="AUTO", x_connector_token=None)
+            self.assertEqual(ctx.exception.status_code, 503)
+
+            h = asyncio.run(app.health(mode=None, x_iq_mode="AUTO"))
+            self.assertFalse(h["authenticated"])
+            self.assertFalse(h["connected"])
+            self.assertEqual(h["connectRequestCount"], 1)
+            attempt = h["lastConnectAttempt"]
+            self.assertEqual(attempt["outcome"], "missing_credentials")
+            self.assertEqual(attempt["stage"], "credential_check")
+            self.assertEqual(attempt["credentialSource"], "missing")
+            self.assertIn("email and password are required", attempt["failureReason"])
+
+            logs_joined = "\n".join(logs)
+            self.assertIn("connect_request_received", logs_joined)
+            self.assertIn("connect_missing_credentials", logs_joined)
+            self.assertIn("connect_result", logs_joined)
+        finally:
+            app._diag_logger.removeHandler(handler)
+
+    def test_connect_route_auth_rejection_records_sanitized_failure_on_health_without_secrets(self):
+        os.environ.pop("IQ_CONNECTOR_TOKEN", None)
+        os.environ["IQ_EMAIL"] = "env-user@example.com"
+        os.environ["IQ_PASSWORD"] = "env-password-999"
+
+        fake_stable_mod = ModuleType("iqoptionapi.stable_api")
+
+        class _FailingAuthClient:
+            def __init__(self, email, password):
+                self.email = email
+                self.password = password
+
+            def connect(self):
+                app._set_connect_stage("ws_open")
+                app._update_connect_attempt(wsOpened=True, wsUrl="wss://iqoption.com/echo/websocket")
+                app._set_connect_stage("auth")
+                app._update_connect_attempt(authHttpStatus=403, authSucceeded=False)
+                return (
+                    False,
+                    "IQ Option authentication rejected by auth.iqoption.com (HTTP 403) for env-user@example.com ssid=leaked-ssid-123",
+                )
+
+        fake_stable_mod.IQ_Option = _FailingAuthClient
+        prev_iq = sys.modules.get("iqoptionapi")
+        prev_stable = sys.modules.get("iqoptionapi.stable_api")
+        prev_patch = app._patch_iqoptionapi
+        prev_reset = app._reset_iq_global_locks
+        logs, handler = self._capture_diag_logs()
+        try:
+            sys.modules["iqoptionapi"] = ModuleType("iqoptionapi")
+            sys.modules["iqoptionapi.stable_api"] = fake_stable_mod
+            app._patch_iqoptionapi = lambda: None
+            app._reset_iq_global_locks = lambda: None
+
+            with self.assertRaises(app.HTTPException) as ctx:
+                app.connect_route(
+                    body=app.ConnectBody(email="body-user@example.com", password="body-secret-pass"),
+                    mode=None,
+                    x_iq_mode="AUTO",
+                    x_connector_token=None,
+                )
+            self.assertEqual(ctx.exception.status_code, 502)
+
+            h = asyncio.run(app.health(mode=None, x_iq_mode="AUTO"))
+            self.assertFalse(h["authenticated"])
+            self.assertFalse(h["connected"])
+            self.assertEqual(h["connectRequestCount"], 1)
+            attempt = h["lastConnectAttempt"]
+            self.assertEqual(attempt["outcome"], "auth_rejected")
+            self.assertEqual(attempt["stage"], "auth")
+            self.assertEqual(attempt["credentialSource"], "request_body")
+            self.assertTrue(attempt["wsOpened"])
+            self.assertEqual(attempt["wsUrl"], "wss://iqoption.com/echo/websocket")
+            self.assertEqual(attempt["authHttpStatus"], 403)
+            self.assertFalse(attempt["authSucceeded"])
+            self.assertIn("HTTP 403", attempt["failureReason"])
+            stages = [s["stage"] for s in attempt["stageHistory"]]
+            self.assertIn("request_received", stages)
+            self.assertIn("ws_open", stages)
+            self.assertIn("auth", stages)
+
+            health_json = json.dumps(h)
+            logs_joined = "\n".join(logs)
+            self.assertIn("connect_request_received", logs_joined)
+            self.assertIn("connect_started", logs_joined)
+            self.assertIn("connect_failed", logs_joined)
+            self.assertIn("connect_result", logs_joined)
+            for forbidden in (
+                "env-user@example.com",
+                "env-password-999",
+                "body-user@example.com",
+                "body-secret-pass",
+                "leaked-ssid-123",
+            ):
+                self.assertNotIn(forbidden, health_json)
+                self.assertNotIn(forbidden, logs_joined)
+        finally:
+            app._diag_logger.removeHandler(handler)
+            app._patch_iqoptionapi = prev_patch
+            app._reset_iq_global_locks = prev_reset
+            if prev_iq is None:
+                sys.modules.pop("iqoptionapi", None)
+            else:
+                sys.modules["iqoptionapi"] = prev_iq
+            if prev_stable is None:
+                sys.modules.pop("iqoptionapi.stable_api", None)
+            else:
+                sys.modules["iqoptionapi.stable_api"] = prev_stable
+
+    def test_connect_route_authenticated_unverified_preserves_fail_closed_and_updates_health_attempt(self):
+        os.environ.pop("IQ_CONNECTOR_TOKEN", None)
+        fake_stable_mod = ModuleType("iqoptionapi.stable_api")
+
+        class _UnverifiedConnectedClient:
+            def __init__(self, email, password):
+                self.email = email
+                self.password = password
+
+            def connect(self):
+                app._set_connect_stage("ws_open")
+                app._update_connect_attempt(wsOpened=True, wsUrl="wss://iqoption.com/echo/websocket")
+                app._set_connect_stage("auth")
+                app._update_connect_attempt(authHttpStatus=200, authSucceeded=True)
+                app._set_connect_stage("send_ssid")
+                app._update_connect_attempt(ssidAccepted=True)
+                return True, None
+
+            def check_connect(self):
+                return True
+
+        fake_stable_mod.IQ_Option = _UnverifiedConnectedClient
+        prev_iq = sys.modules.get("iqoptionapi")
+        prev_stable = sys.modules.get("iqoptionapi.stable_api")
+        prev_patch = app._patch_iqoptionapi
+        prev_reset = app._reset_iq_global_locks
+        logs, handler = self._capture_diag_logs()
+        try:
+            sys.modules["iqoptionapi"] = ModuleType("iqoptionapi")
+            sys.modules["iqoptionapi.stable_api"] = fake_stable_mod
+            app._patch_iqoptionapi = lambda: None
+            app._reset_iq_global_locks = lambda: None
+
+            resp = app.connect_route(
+                body=app.ConnectBody(email="trader@example.com", password="secret-password"),
+                mode=None,
+                x_iq_mode="AUTO",
+                x_connector_token=None,
+            )
+            # Fail-closed invariant preserved: no Practice fallback!
+            self.assertTrue(resp["authenticated"])
+            self.assertFalse(resp["connected"])
+            self.assertEqual(resp["mode"], "UNVERIFIED")
+            self.assertFalse(resp["modeVerified"])
+            self.assertFalse(resp["realTradingEnabled"])
+            self.assertIsNone(resp["accountId"])
+
+            h = asyncio.run(app.health(mode=None, x_iq_mode="AUTO"))
+            attempt = h["lastConnectAttempt"]
+            self.assertEqual(attempt["outcome"], "authenticated_unverified")
+            self.assertTrue(attempt["authenticated"])
+            self.assertFalse(attempt["connected"])
+            self.assertTrue(attempt["wsOpened"])
+            self.assertTrue(attempt["authSucceeded"])
+            self.assertTrue(attempt["ssidAccepted"])
+            self.assertEqual(attempt["mode"], "UNVERIFIED")
+            self.assertFalse(attempt["modeVerified"])
+            self.assertIn("Account Not Verified", attempt["failureReason"])
+
+            attempt_json = json.dumps(attempt)
+            logs_joined = "\n".join(logs)
+            for forbidden in ("trader@example.com", "secret-password"):
+                self.assertNotIn(forbidden, attempt_json)
+                self.assertNotIn(forbidden, logs_joined)
+        finally:
+            app._diag_logger.removeHandler(handler)
+            app._patch_iqoptionapi = prev_patch
+            app._reset_iq_global_locks = prev_reset
+            if prev_iq is None:
+                sys.modules.pop("iqoptionapi", None)
+            else:
+                sys.modules["iqoptionapi"] = prev_iq
+            if prev_stable is None:
+                sys.modules.pop("iqoptionapi.stable_api", None)
+            else:
+                sys.modules["iqoptionapi.stable_api"] = prev_stable
+
+    def test_companion_observation_verifies_dual_wallet_practice_and_real_without_switching_broker_balance(self):
+        os.environ.pop("IQ_CONNECTOR_TOKEN", None)
+        prev_real_enabled = os.environ.get("IQ_REAL_TRADING_ENABLED")
+        os.environ["IQ_REAL_TRADING_ENABLED"] = "false"
+        saved_modules = {k: sys.modules.get(k) for k in ("iqoptionapi", "iqoptionapi.global_value", "iqoptionapi.constants")}
+        m_iq = ModuleType("iqoptionapi")
+        m_gv = ModuleType("iqoptionapi.global_value")
+        m_gv.balance_id = None
+        m_gv.check_websocket_if_connect = 1
+        m_gv.ssl_Mutual_exclusion = False
+        m_gv.ssl_Mutual_exclusion_write = False
+        m_const = ModuleType("iqoptionapi.constants")
+        m_const.ACTIVES = {"EURUSD": 1}
+        sys.modules["iqoptionapi"] = m_iq
+        sys.modules["iqoptionapi.global_value"] = m_gv
+        sys.modules["iqoptionapi.constants"] = m_const
+
+        balances = [
+            {"id": 111001, "type": 1, "amount": 250.0, "currency": "USD"},
+            {"id": 444004, "type": 4, "amount": 10000.0, "currency": "USD"},
+        ]
+
+        class _DualWalletApi:
+            def __init__(self):
+                self.profile = type(
+                    "Profile",
+                    (),
+                    {
+                        "msg": {
+                            "id": 998877,
+                            "currency": "USD",
+                            "balance_type": 0,
+                            "balance_id": None,
+                            "balances": list(balances),
+                        }
+                    },
+                )()
+                self.balances_raw = {"msg": list(balances)}
+                self.websocket_thread = type("T", (), {"is_alive": staticmethod(lambda: True)})()
+                self._nt_pending_req_ids = set()
+                self._nt_ws_responses = {}
+                self._nt_user_settings_balance_id = None
+                self._nt_user_settings_source = None
+                self._nt_user_settings_at = 0.0
+
+            def get_balances(self):
+                self.balances_raw = {"msg": list(balances)}
+
+            def send_websocket_request(self, name, msg, request_id=""):
+                if isinstance(msg, dict) and msg.get("name") == "get-user-settings" and request_id:
+                    self._nt_ws_responses[request_id] = {
+                        "name": "user-settings",
+                        "request_id": request_id,
+                        "msg": {"result": {"configs": []}},
+                    }
+
+        class _DualWalletClient:
+            def __init__(self):
+                self.api = _DualWalletApi()
+                self.change_balance_calls = []
+
+            def check_connect(self):
+                return True
+
+            def get_balances(self):
+                return list(balances)
+
+            def get_profile_ansyc(self):
+                return {"result": dict(self.api.profile.msg)}
+
+            def change_balance(self, mode):
+                self.change_balance_calls.append(mode)
+
+            def get_balance(self):
+                bid = m_gv.balance_id
+                for b in balances:
+                    if b["id"] == bid:
+                        return b["amount"]
+                return None
+
+            def get_currency(self):
+                return "USD"
+
+        try:
+            client = _DualWalletClient()
+            app._client = client
+            app._companion_observation = None
+            app._companion_match_diag = None
+
+            # 1. Initially UNVERIFIED with dual_wallet_selection_required (no silent choice)
+            confirmed, verified = app._detect_balance_mode(client, refresh=True)
+            self.assertEqual(confirmed, "UNVERIFIED")
+            self.assertFalse(verified)
+            h_init = asyncio.run(app.health(mode=None, x_iq_mode="AUTO"))
+            self.assertTrue(h_init["authenticated"])
+            self.assertFalse(h_init["connected"])
+            self.assertEqual(h_init["mode"], "UNVERIFIED")
+            self.assertTrue(h_init["walletSelectionRequired"])
+            self.assertEqual(h_init["verificationFailureReason"], "dual_wallet_selection_required")
+
+            # 2. Optional Companion observation stays optionalTelemetryOnly and does NOT auto-select PRACTICE or REAL
+            obs_practice = app.companion_observation_route(
+                body=app.CompanionObservationBody(
+                    active=True,
+                    appPackage="com.iqoption",
+                    mode="PRACTICE",
+                    source="android_companion_accessibility",
+                    ttlSeconds=45,
+                ),
+                x_connector_token=None,
+            )
+            self.assertTrue(obs_practice["accepted"])
+            self.assertTrue(obs_practice["optionalTelemetryOnly"])
+            h_after_obs = asyncio.run(app.health(mode=None, x_iq_mode="AUTO"))
+            self.assertFalse(h_after_obs["connected"])
+            self.assertEqual(h_after_obs["mode"], "UNVERIFIED")
+
+            # 3. Explicit /select-wallet PRACTICE resolves PRACTICE balance (10000.0) cleanly
+            sel = app.select_wallet_route(
+                body=app.SelectWalletBody(balanceId="444004", mode="PRACTICE"),
+                x_connector_token=None,
+            )
+            self.assertTrue(sel["connected"])
+            self.assertEqual(sel["mode"], "PRACTICE")
+            self.assertFalse(sel["realTradingEnabled"])
+            acct_practice = app.account(fresh=True, x_connector_token=None)
+            self.assertEqual(acct_practice["mode"], "PRACTICE")
+            self.assertEqual(acct_practice["balance"], 10000.0)
+            self.assertEqual(client.change_balance_calls, [])
+
+            # 4. Selecting REAL wallet is rejected unconditionally (even if IQ_REAL_TRADING_ENABLED=true)
+            os.environ["IQ_REAL_TRADING_ENABLED"] = "true"
+            with self.assertRaises(app.HTTPException) as ctx_real:
+                app.select_wallet_route(
+                    body=app.SelectWalletBody(balanceId="111001", mode="REAL"),
+                    x_connector_token=None,
+                )
+            self.assertEqual(ctx_real.exception.status_code, 403)
+        finally:
+            app._user_selected_balance_id = None
+            app._user_selected_mode = None
+            app._user_selected_at = 0.0
+            if prev_real_enabled is None:
+                os.environ.pop("IQ_REAL_TRADING_ENABLED", None)
+            else:
+                os.environ["IQ_REAL_TRADING_ENABLED"] = prev_real_enabled
+            app._companion_observation = None
+            app._companion_match_diag = None
+            for k, v in saved_modules.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+    def test_upstream_auth_429_enforces_cooldown_and_returns_http_429_with_retry_after(self):
+        os.environ.pop("IQ_CONNECTOR_TOKEN", None)
+        app._reset_upstream_auth_cooldown()
+        orig_probe = app._probe_ws_endpoint
+        app._probe_ws_endpoint = lambda ws_url, timeout_seconds=None, include_upgrade=False, verify_tls=False: {
+            "url": ws_url,
+            "host": "iqoption.com",
+            "port": 443,
+            "ok": True,
+            "stage": "ok",
+            "resolvedIps": ["45.88.36.129"],
+            "dnsMs": 5.0,
+            "tcpMs": 5.0,
+            "tlsMs": 8.0,
+            "upgradeMs": None,
+            "tlsVersion": "TLSv1.3",
+            "httpStatus": None,
+            "error": None,
+        }
+        api_cls, _gv, records, cleanup = TestIqConnectorModes._with_patched_http_auth_stubs(
+            self,
+            get_ssid_behavior=lambda _api: type(
+                "RateLimitResp",
+                (),
+                {
+                    "status_code": 429,
+                    "headers": {"Retry-After": "12"},
+                    "cookies": {},
+                    "text": "Too Many Requests",
+                    "json": staticmethod(lambda: {"code": "too_many_requests"}),
+                },
+            )()
+        )
+        logs, handler = self._capture_diag_logs()
+        try:
+            class _RateLimitedIQOption:
+                def __init__(self, email, password):
+                    self.email = email
+                    self.password = password
+                    self.api = api_cls(username=email, password=password)
+
+                def connect(self):
+                    return self.api.connect()
+
+                def check_connect(self):
+                    return False
+
+            sys.modules["iqoptionapi.stable_api"].IQ_Option = _RateLimitedIQOption
+
+            with self.assertRaises(app.HTTPException) as ctx1:
+                app.connect_route(
+                    body=app.ConnectBody(email="rate429@example.com", password="secret-password-429"),
+                    mode=None,
+                    x_iq_mode="AUTO",
+                    x_connector_token=None,
+                )
+            self.assertEqual(ctx1.exception.status_code, 429)
+            self.assertEqual((ctx1.exception.headers or {}).get("Retry-After"), "12")
+            self.assertEqual(records["get_ssid_calls"], 1)
+
+            # Subsequent connect attempt during active upstream cooldown must fail fast with HTTP 429 WITHOUT hitting auth.iqoption.com
+            with self.assertRaises(app.HTTPException) as ctx2:
+                app.connect_route(
+                    body=app.ConnectBody(email="rate429@example.com", password="secret-password-429"),
+                    mode=None,
+                    x_iq_mode="AUTO",
+                    x_connector_token=None,
+                )
+            self.assertEqual(ctx2.exception.status_code, 429)
+            self.assertEqual(records["get_ssid_calls"], 1, "Must not hit auth.iqoption.com while upstream 429 cooldown is active")
+
+            h = asyncio.run(app.health(mode=None, x_iq_mode="AUTO"))
+            self.assertEqual(h["lastConnectAttempt"]["outcome"], "rate_limited")
+            logs_joined = "\n".join(logs)
+            self.assertIn("upstream_auth_rate_limited", logs_joined)
+            self.assertIn("connect_rate_limited", logs_joined)
+            self.assertNotIn("rate429@example.com", logs_joined)
+            self.assertNotIn("secret-password-429", logs_joined)
+        finally:
+            app._reset_upstream_auth_cooldown()
+            app._diag_logger.removeHandler(handler)
+            app._probe_ws_endpoint = orig_probe
+            cleanup()
+
+    def test_unchanged_companion_keepalive_preserves_balance_cache_and_avoids_ws_settings_storm(self):
+        os.environ.pop("IQ_CONNECTOR_TOKEN", None)
+        saved_modules = {k: sys.modules.get(k) for k in ("iqoptionapi", "iqoptionapi.global_value", "iqoptionapi.constants")}
+        m_iq = ModuleType("iqoptionapi")
+        m_gv = ModuleType("iqoptionapi.global_value")
+        m_gv.balance_id = None
+        m_gv.check_websocket_if_connect = 1
+        m_gv.ssl_Mutual_exclusion = False
+        m_gv.ssl_Mutual_exclusion_write = False
+        m_const = ModuleType("iqoptionapi.constants")
+        m_const.ACTIVES = {"EURUSD": 1}
+        sys.modules["iqoptionapi"] = m_iq
+        sys.modules["iqoptionapi.global_value"] = m_gv
+        sys.modules["iqoptionapi.constants"] = m_const
+
+        balances = [
+            {"id": 111001, "type": 1, "amount": 250.0, "currency": "USD"},
+            {"id": 444004, "type": 4, "amount": 10000.0, "currency": "USD"},
+        ]
+
+        class _CountingApi:
+            def __init__(self):
+                self.profile = type(
+                    "Profile",
+                    (),
+                    {"msg": {"id": 998877, "currency": "USD", "balance_type": 0, "balance_id": None, "balances": list(balances)}},
+                )()
+                self.balances_raw = {"msg": list(balances)}
+                self.websocket_thread = type("T", (), {"is_alive": staticmethod(lambda: True)})()
+                self._nt_pending_req_ids = set()
+                self._nt_ws_responses = {}
+                self._nt_user_settings_balance_id = None
+                self._nt_user_settings_source = None
+                self._nt_user_settings_at = 0.0
+                self.ws_settings_queries = 0
+                self.get_balances_calls = 0
+
+            def get_balances(self):
+                self.get_balances_calls += 1
+                self.balances_raw = {"msg": list(balances)}
+
+            def send_websocket_request(self, name, msg, request_id=""):
+                if isinstance(msg, dict) and "user-settings" in str(msg.get("name") or ""):
+                    self.ws_settings_queries += 1
+                    if request_id:
+                        self._nt_ws_responses[request_id] = {
+                            "name": "user-settings",
+                            "request_id": request_id,
+                            "msg": {"result": {"configs": []}},
+                        }
+
+        class _CountingClient:
+            def __init__(self):
+                self.api = _CountingApi()
+
+            def check_connect(self):
+                return True
+
+        try:
+            client = _CountingClient()
+            app._client = client
+            app._companion_observation = None
+            app._companion_match_diag = None
+            app._invalidate_balance_cache()
+
+            # Explicit PRACTICE selection verifies PRACTICE and warms balance cache
+            app.select_wallet_route(
+                body=app.SelectWalletBody(balanceId="444004", mode="PRACTICE"),
+                x_connector_token=None,
+            )
+            acct1 = app.account(fresh=True, x_connector_token=None)
+            self.assertEqual(acct1["mode"], "PRACTICE")
+            self.assertEqual(acct1["balance"], 10000.0)
+            cached_ref = app._last_balance_cache
+            self.assertIsNotNone(cached_ref)
+            ws_queries_before_keepalive = client.api.ws_settings_queries
+            bal_calls_before_keepalive = client.api.get_balances_calls
+
+            # Optional Companion keepalive must NOT wipe _last_balance_cache or override explicit PRACTICE selection
+            obs_keep = app.companion_observation_route(
+                body=app.CompanionObservationBody(
+                    active=True,
+                    appPackage="com.iqoption",
+                    mode="PRACTICE",
+                    detectedBalance=10000.0,
+                    detectedCurrency="USD",
+                    source="android_companion_heartbeat",
+                    ttlSeconds=60,
+                ),
+                x_connector_token=None,
+            )
+            self.assertTrue(obs_keep["optionalTelemetryOnly"])
+            self.assertIs(app._last_balance_cache, cached_ref, "Companion heartbeat must preserve balance cache")
+
+            # Routine /account reads with explicit PRACTICE wallet must not fire WS queries or re-poll get_balances
+            for _ in range(3):
+                acct_cached = app.account(fresh=False, x_connector_token=None)
+                self.assertEqual(acct_cached["mode"], "PRACTICE")
+                self.assertEqual(acct_cached["balance"], 10000.0)
+
+            self.assertEqual(client.api.ws_settings_queries, ws_queries_before_keepalive)
+            self.assertEqual(client.api.get_balances_calls, bal_calls_before_keepalive)
+        finally:
+            app._user_selected_balance_id = None
+            app._user_selected_mode = None
+            app._user_selected_at = 0.0
+            app._companion_observation = None
+            app._companion_match_diag = None
+            app._invalidate_balance_cache()
+            for k, v in saved_modules.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+    def test_companion_observation_rejects_unauthenticated_session_and_reports_zero_connects(self):
+        os.environ.pop("IQ_CONNECTOR_TOKEN", None)
+        orig_client = app._client
+        orig_connect_count = app._connect_request_count
+        try:
+            app._client = None
+            app._connect_request_count = 0
+            app._companion_observation = None
+            app._companion_match_diag = None
+            app._invalidate_balance_cache()
+
+            h = asyncio.run(app.health(mode=None, x_iq_mode="AUTO"))
+            self.assertEqual(h["authenticated"], False)
+            self.assertEqual(h["authenticatedSession"], False)
+            self.assertEqual(h["connected"], False)
+            self.assertEqual(h["neverConnectedSinceBoot"], True)
+            self.assertEqual(h["connectRequestCount"], 0)
+            self.assertEqual(h["verificationFailureReason"], "no_authenticated_broker_session")
+
+            obs_res = app.companion_observation_route(
+                body=app.CompanionObservationBody(
+                    active=True,
+                    appPackage="com.iqoption",
+                    mode="PRACTICE",
+                    detectedBalance=10000.0,
+                    detectedCurrency="USD",
+                    userId="user-a",
+                    deviceId="dev-1",
+                    accountId="acct-1",
+                    ttlSeconds=60,
+                ),
+                x_connector_token=None,
+            )
+            self.assertEqual(obs_res["accepted"], False)
+            self.assertEqual(obs_res["authenticatedSession"], False)
+            self.assertEqual(obs_res["reason"], "broker_session_not_authenticated")
+            self.assertIsNone(app._companion_observation)
+
+            h_after = asyncio.run(app.health(mode=None, x_iq_mode="AUTO"))
+            self.assertEqual(h_after["connected"], False)
+            self.assertEqual(h_after["companionObservationActive"], False)
+            self.assertEqual(h_after["companionMatchDiag"]["rejectionReason"], "broker_session_not_authenticated")
+        finally:
+            app._client = orig_client
+            app._connect_request_count = orig_connect_count
+            app._companion_observation = None
+            app._companion_match_diag = None
+            app._invalidate_balance_cache()
+
+    def test_companion_null_balance_overwrite_protection_and_scope_isolation(self):
+        os.environ.pop("IQ_CONNECTOR_TOKEN", None)
+        orig_client = app._client
+        orig_gen = app._session_generation
+
+        class _AliveClient:
+            class _Api:
+                websocket_thread = type("T", (), {"is_alive": staticmethod(lambda: True)})()
+            api = _Api()
+            def check_connect(self):
+                return True
+
+        try:
+            app._client = _AliveClient()
+            app._session_generation = 77
+            app._companion_observation = None
+            app._companion_match_diag = None
+
+            # 1. Initial valid PRACTICE observation with OCR balance 9850.50
+            r1 = app.companion_observation_route(
+                body=app.CompanionObservationBody(
+                    active=True,
+                    appPackage="com.iqoption",
+                    mode="PRACTICE",
+                    detectedBalance=9850.50,
+                    detectedCurrency="USD",
+                    userId="user-1",
+                    deviceId="dev-1",
+                    accountId="acct-1",
+                    ttlSeconds=60,
+                ),
+                x_connector_token=None,
+            )
+            self.assertTrue(r1["accepted"])
+            self.assertEqual(r1["detectedBalance"], 9850.50)
+
+            # 2. Null balance within same scope/mode/unexpired window preserves prior OCR balance
+            r2 = app.companion_observation_route(
+                body=app.CompanionObservationBody(
+                    active=True,
+                    appPackage="com.iqoption",
+                    mode="PRACTICE",
+                    detectedBalance=None,
+                    detectedCurrency=None,
+                    userId="user-1",
+                    deviceId="dev-1",
+                    accountId="acct-1",
+                    ttlSeconds=60,
+                ),
+                x_connector_token=None,
+            )
+            self.assertTrue(r2["accepted"])
+            self.assertEqual(r2["detectedBalance"], 9850.50)
+            self.assertEqual(r2["detectedCurrency"], "USD")
+
+            # 3. Mode switch PRACTICE -> REAL with null balance MUST NOT reuse PRACTICE balance
+            r3 = app.companion_observation_route(
+                body=app.CompanionObservationBody(
+                    active=True,
+                    appPackage="com.iqoption",
+                    mode="REAL",
+                    detectedBalance=None,
+                    detectedCurrency=None,
+                    userId="user-1",
+                    deviceId="dev-1",
+                    accountId="acct-1",
+                    ttlSeconds=60,
+                ),
+                x_connector_token=None,
+            )
+            self.assertTrue(r3["accepted"])
+            self.assertIsNone(r3["detectedBalance"])
+
+            # 4. Different user/device/account scope with null balance MUST NOT reuse another scope's balance
+            app.companion_observation_route(
+                body=app.CompanionObservationBody(
+                    active=True,
+                    appPackage="com.iqoption",
+                    mode="REAL",
+                    detectedBalance=420.0,
+                    detectedCurrency="USD",
+                    userId="user-1",
+                    deviceId="dev-1",
+                    accountId="acct-1",
+                    ttlSeconds=60,
+                ),
+                x_connector_token=None,
+            )
+            r4 = app.companion_observation_route(
+                body=app.CompanionObservationBody(
+                    active=True,
+                    appPackage="com.iqoption",
+                    mode="REAL",
+                    detectedBalance=None,
+                    detectedCurrency=None,
+                    userId="user-2",
+                    deviceId="dev-2",
+                    accountId="acct-2",
+                    ttlSeconds=60,
+                ),
+                x_connector_token=None,
+            )
+            self.assertTrue(r4["accepted"])
+            self.assertIsNone(r4["detectedBalance"])
+
+            # 5. Expired observation MUST NOT have its balance reused
+            app.companion_observation_route(
+                body=app.CompanionObservationBody(
+                    active=True,
+                    appPackage="com.iqoption",
+                    mode="PRACTICE",
+                    detectedBalance=5000.0,
+                    detectedCurrency="USD",
+                    userId="user-1",
+                    deviceId="dev-1",
+                    accountId="acct-1",
+                    ttlSeconds=60,
+                ),
+                x_connector_token=None,
+            )
+            with app._state_lock:
+                app._companion_observation["expiresAt"] = time.time() - 5.0
+            r5 = app.companion_observation_route(
+                body=app.CompanionObservationBody(
+                    active=True,
+                    appPackage="com.iqoption",
+                    mode="PRACTICE",
+                    detectedBalance=None,
+                    detectedCurrency=None,
+                    userId="user-1",
+                    deviceId="dev-1",
+                    accountId="acct-1",
+                    ttlSeconds=60,
+                ),
+                x_connector_token=None,
+            )
+            self.assertTrue(r5["accepted"])
+            self.assertIsNone(r5["detectedBalance"])
+        finally:
+            app._client = orig_client
+            app._session_generation = orig_gen
+            app._companion_observation = None
+            app._companion_match_diag = None
+            app._invalidate_balance_cache()
+
+    def test_companion_observation_multiple_wallets_same_mode_balance_match_and_mismatch(self):
+        orig_gen = app._session_generation
+        try:
+            app._session_generation = 88
+            bal_list = [
+                {"id": 10001, "type": 1, "amount": 250.0, "currency": "USD"},
+                {"id": 10002, "type": 1, "amount": 1200.0, "currency": "EUR"},
+                {"id": 40001, "type": 4, "amount": 10000.0, "currency": "USD"},
+            ]
+
+            # Multiple REAL wallets without detectedBalance -> fail closed
+            app._set_companion_observation_state(
+                app.CompanionObservationBody(
+                    active=True,
+                    appPackage="com.iqoption",
+                    mode="REAL",
+                    detectedBalance=None,
+                    ttlSeconds=60,
+                )
+            )
+            mode, bid, curr, _ = app._match_companion_observation_to_balances(bal_list)
+            self.assertIsNone(mode)
+            self.assertIsNone(bid)
+            self.assertEqual(app._companion_match_diag["rejectionReason"], "multiple_matching_wallets_without_detected_balance")
+
+            # Mismatched detectedBalance across multiple REAL wallets -> fail closed
+            app._set_companion_observation_state(
+                app.CompanionObservationBody(
+                    active=True,
+                    appPackage="com.iqoption",
+                    mode="REAL",
+                    detectedBalance=999.0,
+                    ttlSeconds=60,
+                )
+            )
+            mode, bid, curr, _ = app._match_companion_observation_to_balances(bal_list)
+            self.assertIsNone(mode)
+            self.assertIsNone(bid)
+            self.assertEqual(app._companion_match_diag["rejectionReason"], "detected_balance_ambiguous_or_mismatch")
+
+            # Exact detectedBalance disambiguates uniquely to wallet 10002
+            app._set_companion_observation_state(
+                app.CompanionObservationBody(
+                    active=True,
+                    appPackage="com.iqoption",
+                    mode="REAL",
+                    detectedBalance=1200.0,
+                    detectedCurrency="EUR",
+                    ttlSeconds=60,
+                )
+            )
+            mode, bid, curr, _ = app._match_companion_observation_to_balances(bal_list)
+            self.assertEqual(mode, "REAL")
+            self.assertEqual(bid, 10002)
+            self.assertEqual(curr, "EUR")
+        finally:
+            app._session_generation = orig_gen
+            app._companion_observation = None
+            app._companion_match_diag = None
+
+    def test_order_placement_timeout_reconciliation_success(self):
+        class TimeoutClient(FakeIqClient):
+            def buy(self, amount, symbol, direction, duration_min):
+                raise TimeoutError("IQ Option websocket send timeout")
+
+            def buy_digital_spot(self, symbol, amount, direction, duration_min):
+                raise TimeoutError("IQ Option digital websocket send timeout")
+
+            def get_positions(self, instrument_type):
+                return True, {
+                    "positions": [{
+                        "id": 99991,
+                        "active": "EURUSD",
+                        "direction": "call",
+                        "amount": 25.0,
+                        "open_time": int(time.time()),
+                    }]
+                }
+
+        client = TimeoutClient(initial_mode="PRACTICE")
+        app._client = client
+        app._broker_wallet_confirmed = True
+        app._active_balance_id = 2
+
+        req = app.OrderRequest(
+            symbol="EURUSD",
+            direction="CALL",
+            amount=25.0,
+            expirySeconds=60,
+            expectedMode="PRACTICE",
+            idempotencyKey="idem-timeout-1",
+        )
+        res = app.place_order(req, x_connector_token=None)
+        self.assertTrue(res["accepted"])
+        self.assertTrue(res.get("reconciledAfterTimeout"))
+        self.assertEqual(res["brokerOrderId"], "99991")
+        self.assertEqual(res["status"], "FILLED")
+
+        # Second call with same idempotencyKey returns cached order
+        dup = app.place_order(req, x_connector_token=None)
+        self.assertTrue(dup["duplicatePrevented"])
+        self.assertEqual(dup["brokerOrderId"], "99991")
+
+    def test_order_placement_timeout_pending_reconciliation_when_unconfirmed(self):
+        class TimeoutClient(FakeIqClient):
+            def buy(self, amount, symbol, direction, duration_min):
+                raise TimeoutError("IQ Option websocket send timeout")
+
+            def buy_digital_spot(self, symbol, amount, direction, duration_min):
+                raise TimeoutError("IQ Option digital websocket send timeout")
+
+            def get_positions(self, instrument_type):
+                return True, {"positions": []}
+
+            def get_optioninfo_v2(self, count):
+                return {"msg": {"closed_options": []}}
+
+        client = TimeoutClient(initial_mode="PRACTICE")
+        app._client = client
+        app._broker_wallet_confirmed = True
+        app._active_balance_id = 2
+
+        req = app.OrderRequest(
+            symbol="EURUSD",
+            direction="CALL",
+            amount=25.0,
+            expirySeconds=60,
+            expectedMode="PRACTICE",
+        )
+        res = app.place_order(req, x_connector_token=None)
+        self.assertFalse(res["accepted"])
+        self.assertEqual(res["status"], "PENDING_RECONCILIATION")
+        self.assertIsNone(res["brokerOrderId"])
+
+    def test_order_placement_timeout_ambiguous_match_pending_reconciliation(self):
+        class TimeoutClient(FakeIqClient):
+            def buy(self, amount, symbol, direction, duration_min):
+                raise TimeoutError("IQ Option websocket send timeout")
+
+            def buy_digital_spot(self, symbol, amount, direction, duration_min):
+                raise TimeoutError("IQ Option digital websocket send timeout")
+
+            def get_positions(self, instrument_type):
+                return True, {
+                    "positions": [
+                        {"id": 88881, "active": "EURUSD", "direction": "call", "amount": 25.0, "open_time": int(time.time())},
+                        {"id": 88882, "active": "EURUSD", "direction": "call", "amount": 25.0, "open_time": int(time.time())},
+                    ]
+                }
+
+        client = TimeoutClient(initial_mode="PRACTICE")
+        app._client = client
+        app._broker_wallet_confirmed = True
+        app._active_balance_id = 2
+
+        req = app.OrderRequest(
+            symbol="EURUSD",
+            direction="CALL",
+            amount=25.0,
+            expirySeconds=60,
+            expectedMode="PRACTICE",
+        )
+        res = app.place_order(req, x_connector_token=None)
+        self.assertFalse(res["accepted"])
+        self.assertEqual(res["status"], "PENDING_RECONCILIATION")
+        self.assertIsNone(res["brokerOrderId"])
+
+    def test_order_buy_none_timeout_does_not_fire_duplicate_digital_and_recovers_ms_active_id(self):
+        class SplitTimeoutClient(FakeIqClient):
+            def __init__(self):
+                super().__init__(initial_mode="PRACTICE")
+                self.buy_calls = 0
+                self.digital_calls = 0
+
+            def buy(self, amount, symbol, direction, duration_min):
+                self.buy_calls += 1
+                return False, None  # Upstream iqoptionapi 5s WS timeout shape
+
+            def buy_digital_spot(self, symbol, amount, direction, duration_min):
+                self.digital_calls += 1
+                return False, None
+
+            def get_positions(self, instrument_type):
+                if instrument_type != "binary-option":
+                    return True, {"positions": []}
+                return True, {
+                    "positions": [{
+                        "active_id": 1,  # EURUSD without text 'active' field
+                        "open_time_millisecond": int(time.time() * 1000),
+                        "user_balance_id": 2,
+                        "raw_event": {
+                            "order_ids": [777123],
+                            "dir": "call",
+                            "buy_amount": 25.0,
+                            "value": 1.0842,
+                        },
+                    }]
+                }
+
+        client = SplitTimeoutClient()
+        app._client = client
+        app._broker_wallet_confirmed = True
+        app._active_balance_id = 2
+
+        req = app.OrderRequest(
+            symbol="EURUSD",
+            direction="CALL",
+            amount=25.0,
+            expirySeconds=60,
+            expectedMode="PRACTICE",
+            idempotencyKey="idem-ms-active-id",
+        )
+        res = app.place_order(req, x_connector_token=None)
+        self.assertEqual(client.buy_calls, 1)
+        self.assertEqual(client.digital_calls, 0, "Must NEVER fall back to buy_digital_spot() when buy() timed out with (False, None)")
+        self.assertTrue(res["accepted"])
+        self.assertTrue(res.get("reconciledAfterTimeout"))
+        self.assertEqual(res["brokerOrderId"], "777123")
+        self.assertEqual(res["filledPrice"], 1.0842)
+
+    def test_order_timeout_recovers_from_captured_ws_order_events(self):
+        saved_modules = {k: sys.modules.get(k) for k in ("iqoptionapi", "iqoptionapi.global_value", "iqoptionapi.constants")}
+        m_iq = ModuleType("iqoptionapi")
+        m_gv = ModuleType("iqoptionapi.global_value")
+        m_gv.balance_id = 2
+        m_gv.check_websocket_if_connect = 1
+        m_gv.ssl_Mutual_exclusion = False
+        m_gv.ssl_Mutual_exclusion_write = False
+        m_const = ModuleType("iqoptionapi.constants")
+        m_const.ACTIVES = {"EURUSD": 1}
+        sys.modules["iqoptionapi"] = m_iq
+        sys.modules["iqoptionapi.global_value"] = m_gv
+        sys.modules["iqoptionapi.constants"] = m_const
+
+        practice_balances = [{"id": 2, "type": 4, "amount": 10000.0, "currency": "USD"}]
+
+        class WsEventTimeoutClient(FakeIqClient):
+            def __init__(self):
+                super().__init__(initial_mode="PRACTICE")
+                self.api = SimpleNamespace(
+                    timesync=SimpleNamespace(server_timestamp=time.time()),
+                    buy_multi_option={},
+                    socket_option_opened={},
+                    order_async={},
+                    buy_id=None,
+                    digital_option_placed_id=None,
+                    balances_raw={"msg": list(practice_balances)},
+                    profile=SimpleNamespace(
+                        msg={
+                            "balance_id": 2,
+                            "balance_type": 4,
+                            "currency": "USD",
+                            "balances": list(practice_balances),
+                        }
+                    ),
+                    get_balances=lambda: None,
+                    _nt_profile_active_id=2,
+                    _nt_profile_active_source="profile",
+                    _nt_profile_active_at=time.time(),
+                )
+
+            def get_profile_answert(self):
+                return self.api.profile.msg
+
+            def buy(self, amount, symbol, direction, duration_min):
+                app._process_ws_frame(self.api, {
+                    "name": "option",
+                    "request_id": "buy",
+                    "status": 2000,
+                    "msg": {
+                        "id": 665544,
+                        "active_id": 1,
+                        "direction": "call",
+                        "amount": 25.0,
+                        "created_millisecond": int(time.time() * 1000),
+                        "value": 1.0851,
+                        "user_balance_id": 2,
+                    },
+                })
+                return False, None
+
+            def get_positions(self, instrument_type):
+                return True, {"positions": []}
+
+            def get_optioninfo_v2(self, count):
+                return {"msg": {"open_options": [], "closed_options": []}}
+
+        try:
+            client = WsEventTimeoutClient()
+            app._client = client
+            app._broker_wallet_confirmed = True
+            app._active_balance_id = 2
+
+            req = app.OrderRequest(
+                symbol="EURUSD",
+                direction="CALL",
+                amount=25.0,
+                expirySeconds=60,
+                expectedMode="PRACTICE",
+                idempotencyKey="idem-ws-frame-recovery",
+            )
+            res = app.place_order(req, x_connector_token=None)
+            self.assertTrue(res["accepted"])
+            self.assertTrue(res.get("reconciledAfterTimeout"))
+            self.assertEqual(res["brokerOrderId"], "665544")
+            self.assertEqual(res["filledPrice"], 1.0851)
+        finally:
+            for k, orig in saved_modules.items():
+                if orig is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = orig
+
+    def test_order_timeout_recovers_open_options_from_get_optioninfo_v2(self):
+        class OpenOptionHistoryClient(FakeIqClient):
+            def buy(self, amount, symbol, direction, duration_min):
+                raise TimeoutError("WS timeout")
+
+            def get_positions(self, instrument_type):
+                return True, {"positions": []}
+
+            def get_optioninfo_v2(self, count):
+                return {
+                    "msg": {
+                        "open_options": [{
+                            "id": 554433,
+                            "active_id": 1,
+                            "direction": "call",
+                            "amount": 25.0,
+                            "created_millisecond": int(time.time() * 1000),
+                            "value": 1.0861,
+                        }],
+                        "closed_options": [],
+                    }
+                }
+
+        client = OpenOptionHistoryClient(initial_mode="PRACTICE")
+        app._client = client
+        app._broker_wallet_confirmed = True
+        app._active_balance_id = 2
+
+        req = app.OrderRequest(
+            symbol="EURUSD",
+            direction="CALL",
+            amount=25.0,
+            expirySeconds=60,
+            expectedMode="PRACTICE",
+            idempotencyKey="idem-open-options-v2",
+        )
+        res = app.place_order(req, x_connector_token=None)
+        self.assertTrue(res["accepted"])
+        self.assertEqual(res["brokerOrderId"], "554433")
+
+    def test_pending_reconciliation_blocks_duplicate_retry_and_recovers_delayed_settlement(self):
+        class DelayedSettlementClient(FakeIqClient):
+            def __init__(self):
+                super().__init__(initial_mode="PRACTICE")
+                self.buy_calls = 0
+                self.settled_visible = False
+
+            def buy(self, amount, symbol, direction, duration_min):
+                self.buy_calls += 1
+                return False, None
+
+            def get_positions(self, instrument_type):
+                return True, {"positions": []}
+
+            def get_optioninfo_v2(self, count):
+                if not self.settled_visible:
+                    return {"msg": {"open_options": [], "closed_options": []}}
+                return {
+                    "msg": {
+                        "open_options": [],
+                        "closed_options": [{
+                            "id": 443322,
+                            "active_id": 1,
+                            "direction": "call",
+                            "amount": 25.0,
+                            "win_amount": 46.25,
+                            "win": "win",
+                            "value": 1.0871,
+                            "created": int(time.time()),
+                        }],
+                    }
+                }
+
+        client = DelayedSettlementClient()
+        app._client = client
+        app._broker_wallet_confirmed = True
+        app._active_balance_id = 2
+
+        req = app.OrderRequest(
+            symbol="EURUSD",
+            direction="CALL",
+            amount=25.0,
+            expirySeconds=60,
+            expectedMode="PRACTICE",
+            idempotencyKey="idem-delayed-pending-1",
+        )
+        first = app.place_order(req, x_connector_token=None)
+        self.assertFalse(first["accepted"])
+        self.assertEqual(first["status"], "PENDING_RECONCILIATION")
+        self.assertIn("idem-delayed-pending-1", app._pending_reconciliations)
+
+        # Replay with same idempotencyKey must NEVER re-submit buy() while unconfirmed
+        replay = app.place_order(req, x_connector_token=None)
+        self.assertEqual(client.buy_calls, 1)
+        self.assertTrue(replay["duplicatePrevented"])
+        self.assertFalse(replay["accepted"])
+        self.assertEqual(replay["status"], "PENDING_RECONCILIATION")
+
+        # Now broker confirms delayed trade in closed_options; read-only reconcile endpoint recovers it cleanly
+        client.settled_visible = True
+        rec = app.reconcile_pending_order(
+            app.ReconcilePendingOrderRequest(
+                symbol="EURUSD",
+                direction="CALL",
+                amount=25.0,
+                submittedAt=first["submittedAt"],
+                idempotencyKey="idem-delayed-pending-1",
+                expectedMode="PRACTICE",
+            ),
+            x_connector_token=None,
+        )
+        self.assertTrue(rec["found"])
+        self.assertEqual(rec["brokerOrderId"], "443322")
+        self.assertEqual(rec["status"], "CLOSED")
+        self.assertAlmostEqual(rec["realizedPnl"], 21.25)
+        self.assertNotIn("idem-delayed-pending-1", app._pending_reconciliations)
+        self.assertEqual(app._idempotency_index.get("idem-delayed-pending-1"), "443322")
+
+    def test_reconciliation_does_not_block_health_busy_state(self):
+        """Read-only reconciliation must not set busyOperation or flag health busy: true."""
+        class SlowReconcileClient(FakeIqClient):
+            def get_positions(self, instrument_type):
+                time.sleep(0.05)
+                return True, {"positions": []}
+            def get_optioninfo_v2(self, count):
+                return {"msg": {"open_options": [], "closed_options": []}}
+
+        client = SlowReconcileClient(initial_mode="PRACTICE")
+        app._client = client
+        app._broker_wallet_confirmed = True
+        app._active_balance_id = 2
+
+        h = asyncio.run(app.health(mode=None, x_iq_mode="AUTO"))
+        self.assertFalse(h["busy"])
+        self.assertIsNone(h["busyOperation"])
+
+    def _with_patched_iqoptionapi(self, fn):
+        module_names = [
+            "requests",
+            "iqoptionapi",
+            "iqoptionapi.global_value",
+            "iqoptionapi.constants",
+            "iqoptionapi.api",
+            "iqoptionapi.stable_api",
+            "iqoptionapi.ws",
+            "iqoptionapi.ws.client",
+        ]
+        saved_modules = {name: sys.modules.get(name) for name in module_names}
+        orig_patched = app._iqoptionapi_patched
+        app._iqoptionapi_patched = False
+        try:
+            m_req = ModuleType("requests")
+            m_req.utils = type("U", (), {"add_dict_to_cookiejar": staticmethod(lambda *a, **k: None)})()
+            m_iq = ModuleType("iqoptionapi")
+            m_gv = ModuleType("iqoptionapi.global_value")
+            m_gv.ssl_Mutual_exclusion = False
+            m_gv.ssl_Mutual_exclusion_write = False
+            m_gv.check_websocket_if_connect = 1
+            m_gv.check_websocket_if_error = False
+            m_gv.websocket_error_reason = None
+            m_gv.SSID = None
+            m_gv.balance_id = 2
+
+            m_const = ModuleType("iqoptionapi.constants")
+            m_const.ACTIVES = {"EURUSD": 1, "GBPUSD": 2}
+
+            class StubWebsocketClient:
+                def __init__(self, api=None):
+                    self.api = api
+
+                def on_message(self, message):
+                    # Simulate upstream iqoptionapi bug: stores buy_multi_option but NEVER sets self.api.result!
+                    data = json.loads(message)
+                    if data.get("name") == "option":
+                        self.api.buy_multi_option[str(data.get("request_id"))] = data.get("msg")
+
+            class StubIQOptionAPI:
+                def __init__(self, *args, **kwargs):
+                    self.session = type("S", (), {"request": lambda *_a, **_k: None})()
+                    self.buy_multi_option = {}
+                    self.buy_successful = None
+                    self.buy_id = None
+                    self.result = None
+
+            class StubIQOption:
+                def connect(self):
+                    return True, None
+
+            m_api = ModuleType("iqoptionapi.api")
+            m_api.IQOptionAPI = StubIQOptionAPI
+            m_stable = ModuleType("iqoptionapi.stable_api")
+            m_stable.IQ_Option = StubIQOption
+            m_ws = ModuleType("iqoptionapi.ws")
+            m_ws_client = ModuleType("iqoptionapi.ws.client")
+            m_ws_client.WebsocketClient = StubWebsocketClient
+
+            sys.modules["requests"] = m_req
+            sys.modules["iqoptionapi"] = m_iq
+            sys.modules["iqoptionapi.global_value"] = m_gv
+            sys.modules["iqoptionapi.constants"] = m_const
+            sys.modules["iqoptionapi.api"] = m_api
+            sys.modules["iqoptionapi.stable_api"] = m_stable
+            sys.modules["iqoptionapi.ws"] = m_ws
+            sys.modules["iqoptionapi.ws.client"] = m_ws_client
+
+            app._patch_iqoptionapi()
+            fn(StubIQOption, StubWebsocketClient, StubIQOptionAPI)
+        finally:
+            app._iqoptionapi_patched = orig_patched
+            for name, mod in saved_modules.items():
+                if mod is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = mod
+
+    def test_safe_stable_buy_immediate_ws_confirmation(self):
+        """_safe_stable_buy and patched on_message must resolve (True, id) immediately when option frame arrives without 5s timeout."""
+        def _run(StubIQOption, StubWebsocketClient, StubIQOptionAPI):
+            api = StubIQOptionAPI()
+            ws = StubWebsocketClient(api)
+
+            def _buyv3(price, active, direction, duration, request_id):
+                assert active == 1
+                ws.on_message(json.dumps({
+                    "name": "option",
+                    "request_id": str(request_id),
+                    "msg": {
+                        "id": 887766,
+                        "active_id": active,
+                        "user_balance_id": 2,
+                    },
+                }))
+
+            api.buyv3 = _buyv3
+
+            class MockStable:
+                def __init__(self, api_obj):
+                    self.api = api_obj
+
+            stable = MockStable(api)
+            t0 = time.monotonic()
+            ok, oid = StubIQOption.buy(stable, 25.0, "EURUSD", "call", 1)
+            elapsed = time.monotonic() - t0
+            self.assertTrue(ok)
+            self.assertEqual(oid, 887766)
+            self.assertTrue(api.result)
+            self.assertEqual(api.buy_id, 887766)
+            self.assertLess(elapsed, 1.0, f"Expected instant resolution, took {elapsed:.2f}s")
+
+        self._with_patched_iqoptionapi(_run)
+
+    def test_safe_stable_buy_immediate_broker_rejection(self):
+        """_safe_stable_buy must return (False, msg) immediately when broker sends rejection message."""
+        def _run(StubIQOption, StubWebsocketClient, StubIQOptionAPI):
+            api = StubIQOptionAPI()
+            ws = StubWebsocketClient(api)
+
+            def _buyv3(price, active, direction, duration, request_id):
+                ws.on_message(json.dumps({
+                    "name": "option",
+                    "request_id": str(request_id),
+                    "msg": {
+                        "message": "Asset is currently closed for trading",
+                    },
+                }))
+
+            api.buyv3 = _buyv3
+
+            class MockStable:
+                def __init__(self, api_obj):
+                    self.api = api_obj
+
+            stable = MockStable(api)
+            t0 = time.monotonic()
+            ok, reason = StubIQOption.buy(stable, 25.0, "EURUSD", "call", 1)
+            elapsed = time.monotonic() - t0
+            self.assertFalse(ok)
+            self.assertIn("Asset is currently closed", reason)
+            self.assertLess(elapsed, 1.0)
+
+        self._with_patched_iqoptionapi(_run)
+
+    def test_pending_order_older_than_240s_reconciles_to_rejected(self):
+        """Pending orders older than 240s with no broker record must resolve to REJECTED with verifiable evidence."""
+        class AbsentClient(FakeIqClient):
+            def get_positions(self, instrument_type):
+                return True, {"positions": []}
+            def get_optioninfo_v2(self, count):
+                return {"msg": {"open_options": [], "closed_options": []}}
+
+        client = AbsentClient(initial_mode="PRACTICE")
+        app._client = client
+        app._broker_wallet_confirmed = True
+        app._active_balance_id = 2
+
+        old_submit_ts = time.time() - 360.0  # 6 minutes ago
+        old_submitted_iso = app._format_iso_utc(old_submit_ts)
+
+        with app._state_lock:
+            app._pending_reconciliations["stuck-order-1"] = {
+                "idempotencyKey": "stuck-order-1",
+                "symbol": "EURUSD",
+                "direction": "CALL",
+                "amount": 25.0,
+                "expirySeconds": 60,
+                "mode": "PRACTICE",
+                "balanceId": "2",
+                "submitTs": old_submit_ts,
+                "submittedAt": old_submitted_iso,
+            }
+
+        rec = app.reconcile_pending_order(
+            app.ReconcilePendingOrderRequest(
+                symbol="EURUSD",
+                direction="CALL",
+                amount=25.0,
+                submittedAt=old_submitted_iso,
+                idempotencyKey="stuck-order-1",
+                expectedMode="PRACTICE",
+            ),
+            x_connector_token=None,
+        )
+
+        self.assertTrue(rec["found"])
+        self.assertEqual(rec["status"], "REJECTED")
+        self.assertIsNone(rec["brokerOrderId"])
+        self.assertIn("No order record found on IQ Option", rec["note"])
+        self.assertNotIn("stuck-order-1", app._pending_reconciliations)
+        self.assertEqual(app._idempotency_index.get("stuck-order-1"), "REJECTED")
+
+        # Second reconciliation call immediately returns REJECTED from idempotency index
+        rec2 = app.reconcile_pending_order(
+            app.ReconcilePendingOrderRequest(
+                symbol="EURUSD",
+                direction="CALL",
+                amount=25.0,
+                submittedAt=old_submitted_iso,
+                idempotencyKey="stuck-order-1",
+                expectedMode="PRACTICE",
+            ),
+            x_connector_token=None,
+        )
+        self.assertTrue(rec2["found"])
+        self.assertEqual(rec2["status"], "REJECTED")
+
+    def test_ws_explicit_result_rejection_fails_409_not_pending_reconciliation(self):
+        """When WS event buffer has an explicit rejection frame after submit, place_order must raise 409 rather than stay PENDING_RECONCILIATION."""
+        class ExplicitRejectWsClient(FakeIqClient):
+            def __init__(self, initial_mode="PRACTICE"):
+                super().__init__(initial_mode=initial_mode)
+                self.api = self._MakeApi()
+
+            class _MakeApi:
+                def __init__(self):
+                    self.profile = type("P", (), {"msg": {"balance_id": 2, "balance_type": 4, "balances": [{"id": 2, "type": 4, "currency": "USD", "amount": 10000.0}]}})()
+                    self.timesync = type("T", (), {"server_timestamp": time.time()})()
+                    self.balances_raw = {"msg": self.profile.msg["balances"]}
+
+            def get_profile_ansyc(self):
+                return self.api.profile.msg
+
+            def buy(self, amount, symbol, direction, duration_min):
+                app._process_ws_frame(self.api, {
+                    "name": "result",
+                    "request_id": "buy",
+                    "status": 4001,
+                    "msg": {
+                        "success": False,
+                        "message": "Purchase time expired / asset closed",
+                    },
+                })
+                return False, None
+
+            def get_positions(self, instrument_type):
+                return True, {"positions": []}
+
+            def get_optioninfo_v2(self, count):
+                return {"msg": {"open_options": [], "closed_options": []}}
+
+        client = ExplicitRejectWsClient(initial_mode="PRACTICE")
+        app._client = client
+        app._broker_wallet_confirmed = True
+        app._active_balance_id = 2
+
+        req = app.OrderRequest(
+            symbol="EURUSD",
+            direction="CALL",
+            amount=25.0,
+            expirySeconds=60,
+            expectedMode="PRACTICE",
+            idempotencyKey="idem-explicit-ws-rej-1",
+        )
+        with self.assertRaises(app.HTTPException) as ctx:
+            app.place_order(req, x_connector_token=None)
+        self.assertEqual(ctx.exception.status_code, 409)
+        self.assertIn("Purchase time expired / asset closed", str(ctx.exception.detail))
+        self.assertNotIn("idem-explicit-ws-rej-1", app._pending_reconciliations)
+
+    def test_safe_on_message_captures_buyComplete_nested_id(self):
+        """Patched WebsocketClient.on_message must extract nested result.id from buyComplete frames immediately."""
+        def _run(StubIQOption, StubWebsocketClient, StubIQOptionAPI):
+            api = StubIQOptionAPI()
+            ws = StubWebsocketClient(api)
+            ws.on_message(json.dumps({
+                "name": "buyComplete",
+                "request_id": "buy",
+                "msg": {
+                    "isSuccessful": True,
+                    "result": {"id": 994411},
+                },
+            }))
+            self.assertTrue(api.result)
+            self.assertEqual(api.buy_id, 994411)
+            self.assertEqual(api.buy_multi_option["buy"]["result"]["id"], 994411)
+
+        self._with_patched_iqoptionapi(_run)
+
+    def test_assets_returns_complete_catalogue_and_order_validation_blocks_closed_or_absent_symbols(self):
+        """GET /assets returns full >200-instrument catalogue across buckets; /order/validate and /order block closed/absent instruments."""
+        class CatalogueClient(FakeIqClient):
+            def __init__(self, initial_mode="PRACTICE"):
+                super().__init__(initial_mode=initial_mode)
+                self._catalogue = {
+                    "binary": {f"FXPAIR{i:03d}": {"open": (i % 3 != 0)} for i in range(90)},
+                    "turbo": {"EURUSD": {"open": True}, "GBPUSD": {"open": True}},
+                    "digital": {"EURUSD-OTC": {"open": False, "suspended": True}, "USDJPY": {"open": True}},
+                    "forex": {f"EXTFX{i:03d}": {"open": True} for i in range(60)},
+                    "crypto": {"BTCUSD": {"open": True}, "ETHUSD": {"open": False}},
+                    "cfd": {"US500": {"open": True}, "NAS100": {"open": True}},
+                    "stocks": {f"STK{i:03d}": {"open": (i % 2 == 0)} for i in range(60)},
+                    "commodities": {"XAUUSD": {"open": True}, "XAGUSD": {"open": False}},
+                }
+                self._catalogue["binary"]["EURUSD"] = {"open": True}
+                self._catalogue["binary"]["AUDUSD"] = {"open": False}
+
+            def get_all_open_time(self):
+                return self._catalogue
+
+        client = CatalogueClient(initial_mode="PRACTICE")
+        app._client = client
+        app._broker_wallet_confirmed = True
+        app._active_balance_id = 2
+
+        full_cat = app.assets(include_closed=True, x_connector_token=None)
+        self.assertGreater(full_cat["count"], 200)
+        self.assertGreater(full_cat["openCount"], 0)
+        self.assertGreater(full_cat["closedCount"], 0)
+        for expected_bucket in ("binary", "turbo", "digital", "forex", "crypto", "cfd", "stocks", "commodities"):
+            self.assertIn(expected_bucket, full_cat["categories"])
+
+        suspended_entry = next(
+            (a for a in full_cat["assets"] if a["symbol"] == "EURUSD-OTC" and a["category"] == "digital"),
+            None,
+        )
+        self.assertIsNotNone(suspended_entry)
+        self.assertFalse(suspended_entry["open"])
+        self.assertEqual(suspended_entry["status"], "SUSPENDED")
+
+        # Validate OPEN symbol passes
+        val_open = app.validate_order(
+            app.OrderRequest(
+                symbol="EURUSD",
+                direction="CALL",
+                amount=15.0,
+                expirySeconds=60,
+                expectedMode="PRACTICE",
+                idempotencyKey="val-open-eurusd",
+            ),
+            x_connector_token=None,
+        )
+        self.assertTrue(val_open["valid"])
+        self.assertEqual(val_open["mappedSymbol"], "EURUSD")
+
+        # Validate CLOSED symbol fails without throwing and provides actual reason
+        val_closed = app.validate_order(
+            app.OrderRequest(
+                symbol="AUDUSD",
+                direction="CALL",
+                amount=15.0,
+                expirySeconds=60,
+                expectedMode="PRACTICE",
+                idempotencyKey="val-closed-audusd",
+            ),
+            x_connector_token=None,
+        )
+        self.assertFalse(val_closed["valid"])
+        self.assertIn("CLOSED", val_closed["reason"])
+
+        # Validate SUSPENDED symbol fails
+        val_susp = app.validate_order(
+            app.OrderRequest(
+                symbol="EURUSD-OTC",
+                direction="PUT",
+                amount=15.0,
+                expirySeconds=60,
+                expectedMode="PRACTICE",
+                idempotencyKey="val-susp-otc",
+            ),
+            x_connector_token=None,
+        )
+        self.assertFalse(val_susp["valid"])
+        self.assertIn("suspended", val_susp["reason"].lower())
+
+        # Validate absent symbol fails
+        val_missing = app.validate_order(
+            app.OrderRequest(
+                symbol="NOSUCHASSET",
+                direction="CALL",
+                amount=15.0,
+                expirySeconds=60,
+                expectedMode="PRACTICE",
+                idempotencyKey="val-absent-1",
+            ),
+            x_connector_token=None,
+        )
+        self.assertFalse(val_missing["valid"])
+        self.assertIn("unavailable", val_missing["reason"].lower())
+
+        # place_order on CLOSED or absent symbol raises 409 before ever calling client.buy
+        with self.assertRaises(app.HTTPException) as ctx_closed:
+            app.place_order(
+                app.OrderRequest(
+                    symbol="AUDUSD",
+                    direction="CALL",
+                    amount=15.0,
+                    expirySeconds=60,
+                    expectedMode="PRACTICE",
+                    idempotencyKey="order-closed-audusd",
+                ),
+                x_connector_token=None,
+            )
+        self.assertEqual(ctx_closed.exception.status_code, 409)
+        self.assertIn("CLOSED", str(ctx_closed.exception.detail))
+        self.assertEqual(len(client.buy_calls), 0)
+
+        with self.assertRaises(app.HTTPException) as ctx_missing:
+            app.place_order(
+                app.OrderRequest(
+                    symbol="NOSUCHASSET",
+                    direction="PUT",
+                    amount=15.0,
+                    expirySeconds=60,
+                    expectedMode="PRACTICE",
+                    idempotencyKey="order-absent-1",
+                ),
+                x_connector_token=None,
+            )
+        self.assertEqual(ctx_missing.exception.status_code, 409)
+        self.assertIn("unavailable", str(ctx_missing.exception.detail).lower())
+        self.assertEqual(len(client.buy_calls), 0)
+
+    def test_assets_retries_transient_failure_and_caches_per_session(self):
+        """GET /assets recovers from transient get_all_open_time failure/empty dict, caches per session unless fresh=True, and raises 504 on persistent timeout."""
+        class FlakyAssetsClient(FakeIqClient):
+            def __init__(self, initial_mode="PRACTICE"):
+                super().__init__(initial_mode=initial_mode)
+                self.open_time_calls = 0
+                self.mode = "retry_then_succeed"  # retry_then_succeed | persistent_timeout
+
+            def get_all_open_time(self):
+                self.open_time_calls += 1
+                if self.mode == "persistent_timeout":
+                    raise TimeoutError("upstream open_time stalled")
+                if self.open_time_calls == 1:
+                    return {}
+                return {
+                    "binary": {"EURUSD": {"open": True}, "GBPUSD": {"open": False}},
+                    "crypto": {"BTCUSD": {"open": True}},
+                }
+
+        client = FlakyAssetsClient(initial_mode="PRACTICE")
+        app._client = client
+        app._broker_wallet_confirmed = True
+        app._active_balance_id = 2
+        app._invalidate_assets_cache()
+
+        # First call returns empty on attempt 1, recovers cleanly on attempt 2
+        res1 = app.assets(include_closed=True, fresh=False, x_connector_token=None)
+        self.assertEqual(client.open_time_calls, 2)
+        self.assertGreaterEqual(res1["count"], 3)
+        self.assertTrue(any(a["symbol"] == "EURUSD" and a["open"] is True for a in res1["assets"]))
+        self.assertTrue(any(a["symbol"] == "BTCUSD" and a["assetClass"] == "CRYPTO" for a in res1["assets"]))
+
+        # Second call within session cache TTL reuses cached payload without hitting get_all_open_time
+        res2 = app.assets(include_closed=True, fresh=False, x_connector_token=None)
+        self.assertEqual(client.open_time_calls, 2)
+        self.assertEqual(res2["count"], res1["count"])
+
+        # Explicit fresh=True bypasses session cache
+        res3 = app.assets(include_closed=True, fresh=True, x_connector_token=None)
+        self.assertEqual(client.open_time_calls, 3)
+        self.assertEqual(res3["count"], res1["count"])
+
+        # Persistent timeout across retries raises 504 rather than silent empty list
+        client.mode = "persistent_timeout"
+        app._invalidate_assets_cache()
+        with self.assertRaises(app.HTTPException) as ctx_504:
+            app.assets(include_closed=True, fresh=True, x_connector_token=None)
+        self.assertEqual(ctx_504.exception.status_code, 504)
+
+    def test_safe_get_all_open_time_isolates_malformed_or_timed_out_buckets_without_502(self):
+        """Missing keys (None/'turbo'), dotless symbols, and partial bucket timeouts must return healthy buckets without crashing HTTP 502."""
+        def _run(StubIQOption, StubWebsocketClient, StubIQOptionAPI):
+            class PartialApi(StubIQOptionAPI):
+                def __init__(self):
+                    super().__init__()
+                    self.api_option_init_all_result_v2 = None
+                    self.underlying_list_data = None
+                    self.instruments = None
+                    self.ws_alive = True
+
+                def websocket_alive(self):
+                    return self.ws_alive
+
+                def get_api_option_init_all_v2(self):
+                    # No "turbo" key, None entries, and dotless active names (would crash unpatched iqoptionapi with KeyError/IndexError)
+                    self.api_option_init_all_result_v2 = {
+                        "result": {
+                            "binary": {
+                                "actives": {
+                                    "1": {"name": "front.EURUSD", "enabled": True, "suspended": False},
+                                    "2": {"name": "GBPUSD-OTC", "enabled": True, "suspended": False},
+                                    "3": None,
+                                }
+                            }
+                        }
+                    }
+
+                def get_digital_underlying(self):
+                    # Upstream rejects underlying-list with WS error status 4001 -> must not spin until timeout
+                    ws.on_message(json.dumps({
+                        "name": "underlying-list",
+                        "status": 4001,
+                        "msg": {"isSuccessful": False},
+                    }))
+
+                def get_instruments(self, inst_type):
+                    if inst_type == "cfd":
+                        raise RuntimeError("malformed cfd schema")
+                    if inst_type == "forex":
+                        self.instruments = {
+                            "instruments": [
+                                {"id": "fx.AUDUSD", "name": "AUDUSD", "enabled": True, "is_suspended": False, "schedule": [{"open": 0, "close": int(time.time()) + 3600}]},
+                            ]
+                        }
+                    elif inst_type == "crypto":
+                        self.instruments = {
+                            "instruments": [
+                                {"id": "cry.BTCUSD", "name": "front.BTCUSD", "enabled": True, "is_suspended": False, "schedule": [{"open": 0, "close": int(time.time()) + 3600}]},
+                            ]
+                        }
+
+            api = PartialApi()
+            ws = StubWebsocketClient(api)
+            stable = type("S", (), {"api": api, "suspend": 0})()
+            # Bind patched methods onto stable instance
+            stable.get_all_init_v2 = lambda *a, **k: StubIQOption.get_all_init_v2(stable, *a, **k)
+            stable.get_digital_underlying_list_data = lambda *a, **k: StubIQOption.get_digital_underlying_list_data(stable, *a, **k)
+            stable.get_instruments = lambda *a, **k: StubIQOption.get_instruments(stable, *a, **k)
+            stable.get_all_open_time = lambda *a, **k: StubIQOption.get_all_open_time(stable, *a, **k)
+
+            open_time = stable.get_all_open_time()
+            self.assertIn("binary", open_time)
+            self.assertIn("EURUSD", open_time["binary"])
+            self.assertIn("GBPUSD-OTC", open_time["binary"])
+            self.assertIn("forex", open_time)
+            self.assertIn("AUDUSD", open_time["forex"])
+            self.assertIn("crypto", open_time)
+            self.assertIn("BTCUSD", open_time["crypto"])
+            self.assertNotIn("digital", open_time)
+            self.assertNotIn("cfd", open_time)
+
+            # Verify GET /assets builds full catalogue from the resilient _safe_get_all_open_time_impl without 502
+            client = FakeIqClient(initial_mode="PRACTICE")
+            client.get_all_open_time = stable.get_all_open_time
+            app._client = client
+            app._broker_wallet_confirmed = True
+            app._active_balance_id = 2
+            app._invalidate_assets_cache()
+
+            cat = app.assets(include_closed=True, fresh=True, x_connector_token=None)
+            self.assertGreaterEqual(cat["count"], 4)
+            syms = {item["symbol"]: item for item in cat["assets"]}
+            self.assertTrue(syms["EURUSD"]["open"])
+            self.assertTrue(syms["AUDUSD"]["open"])
+            self.assertEqual(syms["BTCUSD"]["assetClass"], "CRYPTO")
+
+        self._with_patched_iqoptionapi(_run)
+
+    def test_assets_returns_503_when_all_buckets_fail_with_ws_disconnect(self):
+        """When WebSocket drops cleanly during catalogue retrieval across all buckets, /assets returns HTTP 503 rather than an unhandled 502 crash."""
+        class DisconnectedAssetsClient(FakeIqClient):
+            def get_all_open_time(self):
+                raise ConnectionError("IQ Option WebSocket disconnected while retrieving market catalogue.")
+
+        client = DisconnectedAssetsClient(initial_mode="PRACTICE")
+        app._client = client
+        app._broker_wallet_confirmed = True
+        app._active_balance_id = 2
+        app._invalidate_assets_cache()
+
+        with self.assertRaises(app.HTTPException) as ctx:
+            app.assets(include_closed=True, fresh=True, x_connector_token=None)
+        self.assertEqual(ctx.exception.status_code, 503)
+
+    def test_assets_does_not_block_on_unrelated_lock_operations_and_coalesces_concurrent_calls(self):
+        """GET /assets must never fail with 503 busy while _lock is held by /candles or /account, and 4 concurrent /assets callers must coalesce into 1 upstream call."""
+        open_time_calls = []
+        open_time_started = threading.Event()
+        release_open_time = threading.Event()
+
+        class ConcurrentAssetsClient(FakeIqClient):
+            def get_all_open_time(self):
+                open_time_calls.append(time.monotonic())
+                open_time_started.set()
+                release_open_time.wait(timeout=2.0)
+                return {
+                    "binary": {"EURUSD": {"open": True}, "GBPUSD": {"open": True}},
+                    "crypto": {"BTCUSD": {"open": True}},
+                }
+
+        orig_lock_timeout = app._LOCK_ACQUIRE_TIMEOUT
+        app._LOCK_ACQUIRE_TIMEOUT = 0.05
+        app._client = ConcurrentAssetsClient(initial_mode="PRACTICE")
+        app._confirmed_mode = "PRACTICE"
+        app._mode_verified = True
+        app._broker_wallet_confirmed = True
+        app._active_balance_id = 2
+        app._invalidate_assets_cache()
+
+        lock_acquired = threading.Event()
+        release_lock = threading.Event()
+
+        def hold_unrelated_lock():
+            app._lock.acquire()
+            try:
+                lock_acquired.set()
+                release_lock.wait(timeout=2.0)
+            finally:
+                app._lock.release()
+
+        holder = threading.Thread(target=hold_unrelated_lock, daemon=True)
+        holder.start()
+        self.assertTrue(lock_acquired.wait(timeout=1.0))
+
+        results = []
+        errors = []
+
+        def fetch_assets_worker(fresh_flag: bool):
+            try:
+                results.append(app.assets(include_closed=True, fresh=fresh_flag, x_connector_token=None))
+            except BaseException as exc:
+                errors.append(exc)
+
+        try:
+            # 1. Confirm unrelated operations (/candles) succeed concurrently without lock contention
+            candle_res = app.candles(app.CandlesQuery(symbol="EURUSD", interval=60, count=2), x_iq_mode="PRACTICE", x_connector_token=None)
+            self.assertIsInstance(candle_res, dict)
+            self.assertIn("candles", candle_res)
+
+            # 2. Launch 4 concurrent /assets requests while _lock is STILL held by unrelated work
+            workers = [
+                threading.Thread(target=fetch_assets_worker, args=(False,), daemon=True),
+                threading.Thread(target=fetch_assets_worker, args=(False,), daemon=True),
+                threading.Thread(target=fetch_assets_worker, args=(True,), daemon=True),
+                threading.Thread(target=fetch_assets_worker, args=(False,), daemon=True),
+            ]
+            for w in workers:
+                w.start()
+
+            self.assertTrue(open_time_started.wait(timeout=1.0))
+            time.sleep(0.12)  # Exceed _LOCK_ACQUIRE_TIMEOUT (0.05s) while all 4 workers wait cleanly on _inflight_assets
+            release_open_time.set()
+            for w in workers:
+                w.join(timeout=2.5)
+
+            self.assertEqual(errors, [])
+            self.assertEqual(len(results), 4)
+            self.assertEqual(len(open_time_calls), 1, "Concurrent /assets callers must coalesce into a single upstream call")
+            for res in results:
+                self.assertGreaterEqual(res["count"], 3)
+                self.assertTrue(any(a["symbol"] == "EURUSD" and a["open"] is True for a in res["assets"]))
+        finally:
+            release_open_time.set()
+            release_lock.set()
+            holder.join(timeout=1.0)
+            app._LOCK_ACQUIRE_TIMEOUT = orig_lock_timeout
+
+    def test_assets_timeout_stays_within_single_budget_without_double_blocking(self):
+        """Slow get_all_open_time that exceeds _ASSETS_TIMEOUT fails cleanly with HTTP 504 within one budget window (not 2x) and leaves /assets clean afterward."""
+        release_blocker = threading.Event()
+
+        class HangingAssetsClient(FakeIqClient):
+            def get_all_open_time(self):
+                release_blocker.wait(timeout=3.0)
+                return {"binary": {"EURUSD": {"open": True}}}
+
+        orig_assets_timeout = app._ASSETS_TIMEOUT
+        app._ASSETS_TIMEOUT = 0.12
+        app._client = HangingAssetsClient(initial_mode="PRACTICE")
+        app._confirmed_mode = "PRACTICE"
+        app._mode_verified = True
+        app._broker_wallet_confirmed = True
+        app._active_balance_id = 2
+        app._invalidate_assets_cache()
+
+        try:
+            t0 = time.monotonic()
+            with self.assertRaises(app.HTTPException) as ctx:
+                app.assets(include_closed=True, fresh=True, x_connector_token=None)
+            elapsed = time.monotonic() - t0
+            self.assertEqual(ctx.exception.status_code, 504)
+            self.assertLess(elapsed, 0.5, f"Timeout must not double-wait across retries (took {elapsed:.2f}s)")
+            self.assertIsNone(app._inflight_assets)
+        finally:
+            release_blocker.set()
+            app._ASSETS_TIMEOUT = orig_assets_timeout
+
 
 if __name__ == "__main__":
     unittest.main()
+
+

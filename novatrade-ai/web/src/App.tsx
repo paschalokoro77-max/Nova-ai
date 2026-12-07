@@ -11,6 +11,7 @@ import {
   ChevronDown,
   History,
   LayoutDashboard,
+  Loader2,
   LogOut,
   Menu,
   Monitor,
@@ -19,6 +20,7 @@ import {
   Play,
   Radar,
   RefreshCw,
+  Search,
   ShieldAlert,
   ShieldCheck,
   Sliders,
@@ -63,12 +65,16 @@ import type {
   SignalRecord,
   ThemePreference,
   Timeframe,
+  UnifiedMarketInstrument,
+  UnifiedMarketsCatalogueResponse,
   ToastNotice,
   UserProfile,
 } from './types';
 import { apiRequest, sanitizeErrorMessage } from './lib/api';
+import { describeIqVerificationDiagnostics } from './lib/iqDiagnostics';
 import {
   fetchUserWorkspaceFromSupabase,
+  getActiveSession,
   isAuthCallbackRoute,
   isSupabaseConfigured,
   loadSupabaseProfile,
@@ -206,11 +212,23 @@ export default function App() {
 
   // Market & Chart state
   const [assets, setAssets] = useState<AssetDefinition[]>([]);
+  const [unifiedCatalogue, setUnifiedCatalogue] = useState<UnifiedMarketsCatalogueResponse | null>(null);
+  const [catalogueLoading, setCatalogueLoading] = useState(false);
+  const [catalogueError, setCatalogueError] = useState<string | null>(null);
+  const [marketBrokerFilter, setMarketBrokerFilter] = useState<'all' | 'iq_option' | 'mt5' | 'reference'>('all');
+  const [marketCategoryFilter, setMarketCategoryFilter] = useState<string>('ALL');
+  const [marketStatusFilter, setMarketStatusFilter] = useState<'all' | 'open' | 'closed'>('all');
+  const [marketSearchQuery, setMarketSearchQuery] = useState('');
+  const [marketRouteAccountId, setMarketRouteAccountId] = useState<string>('');
+  const [marketValidation, setMarketValidation] = useState<BrokerOrderValidationResult | null>(null);
+  const [marketValidating, setMarketValidating] = useState(false);
+  const [marketExpiryDraft, setMarketExpiryDraft] = useState<string>('60');
   const [selectedSymbol, setSelectedSymbol] = useState('EURUSD');
   const [selectedTimeframe, setSelectedTimeframe] = useState<Timeframe>('1m');
   const [candleFeed, setCandleFeed] = useState<CandleFeedResponse | null>(null);
   const [candleLoading, setCandleLoading] = useState(false);
   const [candleError, setCandleError] = useState<string | null>(null);
+  const [streamRestartNonce, setStreamRestartNonce] = useState(0);
 
   // Platform state
   const [health, setHealth] = useState<HealthStatus | null>(null);
@@ -261,10 +279,24 @@ export default function App() {
 
   // Interactive controls, toasts, and confirmations
   const [manualStakeDraft, setManualStakeDraft] = useState('50');
+  const [dashboardReady, setDashboardReady] = useState(false);
+  const [dashboardLoadError, setDashboardLoadError] = useState<string | null>(null);
+  const [brokerSyncing, setBrokerSyncing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [scanning, setScanning] = useState(false);
+  const dashboardReadyRef = useRef(false);
+  const serverHydratedFromSupabaseRef = useRef(false);
+  const authProfileUserIdRef = useRef<string | null>(null);
+  const userTouchedDashboardSourceRef = useRef(false);
   const refreshInFlightRef = useRef(false);
+  const brokerSyncInFlightRef = useRef(false);
   const brokerActionInFlightRef = useRef(false);
+  const lastAssetsFetchAtRef = useRef(0);
+  const assetsLoadedRef = useRef(false);
+  const iqRateLimitUntilRef = useRef(0);
+  const lastAutoReconcileAtRef = useRef(0);
+  const autoReconcileInFlightRef = useRef(false);
+  const brokerStatusRef = useRef<BrokerStatusSnapshot | null>(null);
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
   const [confirmState, setConfirmState] = useState<{
     type: 'emergency-stop' | 'reset-daily' | 'arm-auto' | null;
@@ -291,6 +323,37 @@ export default function App() {
     return headers;
   }, [supabaseAccessToken]);
 
+  const resetWorkspaceClientState = useCallback(() => {
+    dashboardReadyRef.current = false;
+    serverHydratedFromSupabaseRef.current = false;
+    authProfileUserIdRef.current = null;
+    userTouchedDashboardSourceRef.current = false;
+    assetsLoadedRef.current = false;
+    lastAssetsFetchAtRef.current = 0;
+    brokerStatusRef.current = null;
+    setDashboardReady(false);
+    setDashboardLoadError(null);
+    setBrokerSyncing(false);
+    setHealth(null);
+    setRiskStatus(null);
+    setAiSettings(null);
+    setAutoArmed(false);
+    setAutoStatus('WAITING FOR OPPORTUNITY');
+    setBrokerStatus(null);
+    setBrokerCatalog([]);
+    setBrokerAccounts([]);
+    setActiveBrokerAccountId(null);
+    setAutoBrokerExecution(false);
+    setBrokerOrders([]);
+    setPaperTrades([]);
+    setActiveTrades([]);
+    setSignals([]);
+    setProposals([]);
+    setAnalytics(null);
+    setActivity([]);
+    setCurrentAnalysis(null);
+  }, []);
+
   // Auth & persistent session initialization
   useEffect(() => {
     if (!isSupabaseConfigured || !supabase) {
@@ -314,10 +377,15 @@ export default function App() {
     supabase.auth.getSession().then(async ({ data }) => {
       if (!mounted) return;
       if (data.session?.user) {
+        const uid = data.session.user.id;
         setSupabaseAccessToken(data.session.access_token);
-        const p = await loadSupabaseProfile(data.session.user.id, data.session.user.email || '');
-        if (mounted) setProfile(p);
+        if (authProfileUserIdRef.current !== uid) {
+          authProfileUserIdRef.current = uid;
+          const p = await loadSupabaseProfile(uid, data.session.user.email || '');
+          if (mounted) setProfile(p);
+        }
       } else {
+        authProfileUserIdRef.current = null;
         setProfile(null);
       }
       setAuthReady(true);
@@ -326,11 +394,19 @@ export default function App() {
     const { data: sub } = supabase.auth.onAuthStateChange(async (_event, session) => {
       if (!mounted) return;
       if (session?.user) {
+        const uid = session.user.id;
         setSupabaseAccessToken(session.access_token);
-        const p = await loadSupabaseProfile(session.user.id, session.user.email || '');
-        if (mounted) setProfile(p);
+        if (authProfileUserIdRef.current !== uid) {
+          if (authProfileUserIdRef.current !== null) {
+            resetWorkspaceClientState();
+          }
+          authProfileUserIdRef.current = uid;
+          const p = await loadSupabaseProfile(uid, session.user.email || '');
+          if (mounted) setProfile(p);
+        }
       } else {
         setSupabaseAccessToken(null);
+        resetWorkspaceClientState();
         setProfile(null);
       }
     });
@@ -339,97 +415,305 @@ export default function App() {
       mounted = false;
       sub.subscription.unsubscribe();
     };
-  }, []);
+  }, [resetWorkspaceClientState]);
 
-  const refreshPlatformState = useCallback(async (forceOrEvent?: unknown) => {
-    const force = forceOrEvent === true;
-    if (!force && (refreshInFlightRef.current || brokerActionInFlightRef.current)) {
-      return;
-    }
-    refreshInFlightRef.current = true;
-    try {
-      const [
-        healthRes,
-        assetsRes,
-        riskRes,
-        aiRes,
-        autoRes,
-        brokerRes,
-        catalogRes,
-        accountsRes,
-        brokerOrdersRes,
-        tradesRes,
-        signalsRes,
-        proposalsRes,
-        analyticsRes,
-        activityRes,
-        androidDevicesRes,
-        androidAnalysesRes,
-        androidActionsRes,
-      ] = await Promise.all([
-        apiRequest<HealthStatus>('/api/health', { headers: authHeaders }),
-        apiRequest<{ assets: AssetDefinition[] }>('/api/market/assets', { headers: authHeaders }),
-        apiRequest<RiskStatus>('/api/risk/status', { headers: authHeaders }),
-        apiRequest<{ settings: AiSettings }>('/api/ai/settings', { headers: authHeaders }),
-        apiRequest<{ armed: boolean; status?: string }>('/api/auto-paper/status', { headers: authHeaders }),
-        apiRequest<BrokerStatusSnapshot>('/api/broker/status', { headers: authHeaders }),
-        apiRequest<{ brokers: BrokerCatalogItem[] }>('/api/brokers/catalog', { headers: authHeaders }),
-        apiRequest<{
-          activeAccountId: string | null;
-          autoExecuteBrokerDemo?: boolean;
-          accounts: ManagedBrokerAccountPublic[];
-        }>('/api/brokers/accounts', { headers: authHeaders }),
-        apiRequest<{ orders: BrokerOrderRecord[] }>('/api/brokers/orders', { headers: authHeaders }),
-        apiRequest<{ trades: PaperTrade[]; activeTrades: PaperTrade[] }>('/api/paper-trades', { headers: authHeaders }),
-        apiRequest<{ signals: SignalRecord[] }>('/api/signals', { headers: authHeaders }),
-        apiRequest<{ proposals: AssistedProposal[] }>('/api/assisted/proposals', { headers: authHeaders }),
-        apiRequest<AnalyticsSummary>('/api/analytics', { headers: authHeaders }),
-        apiRequest<{ events: ActivityEvent[] }>('/api/activity', { headers: authHeaders }),
-        apiRequest<{ devices: AndroidDevicePublic[] }>('/api/android/devices', { headers: authHeaders }).catch(() => ({
-          devices: [],
-        })),
-        apiRequest<{ analyses: AndroidScreenAnalysisRecord[] }>('/api/android/analyses', { headers: authHeaders }).catch(
-          () => ({ analyses: [] })
-        ),
-        apiRequest<{ actions: AndroidActionQueueItem[] }>('/api/android/actions', { headers: authHeaders }).catch(() => ({
-          actions: [],
-        })),
-      ]);
+  const syncLiveBrokerAndAssets = useCallback(
+    async (force: boolean, currentOrders?: BrokerOrderRecord[]) => {
+      if (!force && brokerSyncInFlightRef.current) return;
+      brokerSyncInFlightRef.current = true;
+      setBrokerSyncing(true);
+      try {
+        const now = Date.now();
+        const shouldFetchAssets = force || !assetsLoadedRef.current || now - lastAssetsFetchAtRef.current >= 60_000;
+        const isIqCooldownActive = !force && now < iqRateLimitUntilRef.current && brokerStatusRef.current !== null;
 
-      setHealth(healthRes);
-      setMode(healthRes.mode);
-      setAssets(assetsRes.assets);
-      setRiskStatus(riskRes);
-      setAiSettings(aiRes.settings);
-      setAutoArmed(autoRes.armed);
-      setAutoStatus(autoRes.status || 'WAITING FOR OPPORTUNITY');
-      setBrokerStatus(brokerRes ?? null);
-      setBrokerCatalog(Array.isArray(catalogRes?.brokers) ? catalogRes.brokers : []);
-      setBrokerAccounts(Array.isArray(accountsRes?.accounts) ? accountsRes.accounts.filter(Boolean) : []);
-      setActiveBrokerAccountId(accountsRes?.activeAccountId ?? null);
-      setAutoBrokerExecution(Boolean(accountsRes?.autoExecuteBrokerDemo) && !riskRes?.emergencyStop);
-      setBrokerOrders(brokerOrdersRes.orders);
-      setPaperTrades(tradesRes.trades);
-      setActiveTrades(tradesRes.activeTrades);
-      setSignals(signalsRes.signals);
-      setProposals(proposalsRes.proposals);
-      setAnalytics(analyticsRes);
-      setActivity(activityRes.events);
-      setAndroidDevices(Array.isArray(androidDevicesRes?.devices) ? androidDevicesRes.devices : []);
-      setAndroidAnalyses(Array.isArray(androidAnalysesRes?.analyses) ? androidAnalysesRes.analyses : []);
-      setAndroidActions(Array.isArray(androidActionsRes?.actions) ? androidActionsRes.actions : []);
-      if (!currentAnalysis && signalsRes.signals[0]) {
-        setCurrentAnalysis(signalsRes.signals[0]);
+        const [brokerRes, accountsRes, assetsRes] = await Promise.all([
+          isIqCooldownActive
+            ? Promise.resolve(brokerStatusRef.current!)
+            : apiRequest<BrokerStatusSnapshot>('/api/broker/status', { headers: authHeaders }).catch(() => null),
+          apiRequest<{
+            activeAccountId: string | null;
+            autoExecuteBrokerDemo?: boolean;
+            accounts: ManagedBrokerAccountPublic[];
+          }>('/api/brokers/accounts', { headers: authHeaders }).catch(() => null),
+          shouldFetchAssets && !isIqCooldownActive
+            ? apiRequest<{ assets: AssetDefinition[] }>('/api/market/assets', { headers: authHeaders }).catch(() => null)
+            : Promise.resolve(null),
+        ]);
+
+        if (brokerRes) {
+          brokerStatusRef.current = brokerRes;
+          if (brokerRes.diagnostics?.rateLimited) {
+            const parsedUntil = brokerRes.diagnostics.cooldownUntil ? Date.parse(brokerRes.diagnostics.cooldownUntil) : NaN;
+            const fallbackUntil =
+              Date.now() + Math.max(1, Number(brokerRes.diagnostics.retryAfterSeconds ?? 15)) * 1000;
+            const baseUntil = Number.isFinite(parsedUntil) ? Math.max(parsedUntil, Date.now() + 1_000) : fallbackUntil;
+            const jitterMs = 750 + Math.floor(Math.random() * 1_250);
+            iqRateLimitUntilRef.current = Math.max(iqRateLimitUntilRef.current, baseUntil + jitterMs);
+          } else {
+            iqRateLimitUntilRef.current = 0;
+          }
+          setBrokerStatus(brokerRes);
+        }
+
+        if (accountsRes) {
+          setBrokerAccounts(Array.isArray(accountsRes.accounts) ? accountsRes.accounts.filter(Boolean) : []);
+          setActiveBrokerAccountId(accountsRes.activeAccountId ?? null);
+          setAutoBrokerExecution(Boolean(accountsRes.autoExecuteBrokerDemo));
+        }
+
+        if (assetsRes && Array.isArray(assetsRes.assets)) {
+          setAssets(assetsRes.assets);
+          assetsLoadedRef.current = assetsRes.assets.length > 0;
+          lastAssetsFetchAtRef.current = Date.now();
+        }
+
+        const ordersSnapshot = currentOrders ?? [];
+        if (
+          !isIqCooldownActive &&
+          !autoReconcileInFlightRef.current &&
+          Date.now() - lastAutoReconcileAtRef.current >= 15_000 &&
+          ordersSnapshot.some((ord) => ord.status === 'PENDING_RECONCILIATION')
+        ) {
+          autoReconcileInFlightRef.current = true;
+          lastAutoReconcileAtRef.current = Date.now();
+          void apiRequest<{ updatedCount: number; orders: BrokerOrderRecord[] }>('/api/brokers/orders/reconcile', {
+            method: 'POST',
+            headers: authHeaders,
+            body: JSON.stringify({}),
+          })
+            .then((reconcileRes) => {
+              if (Array.isArray(reconcileRes?.orders) && reconcileRes.updatedCount > 0) {
+                setBrokerOrders(reconcileRes.orders);
+              }
+            })
+            .catch(() => {
+              // Non-blocking background sync: backend scheduler also retries automatically.
+            })
+            .finally(() => {
+              autoReconcileInFlightRef.current = false;
+            });
+        }
+      } finally {
+        brokerSyncInFlightRef.current = false;
+        setBrokerSyncing(false);
       }
-    } catch (err) {
-      pushToast('error', 'Connection Issue', err instanceof Error ? err.message : 'Unable to reach NovaTrade API.');
-    } finally {
-      refreshInFlightRef.current = false;
-    }
-  }, [authHeaders, currentAnalysis, pushToast]);
+    },
+    [authHeaders]
+  );
 
-  // Hydrate Supabase user workspace once session becomes active
+  const refreshPlatformState = useCallback(
+    async (forceOrEvent?: unknown) => {
+      const force = forceOrEvent === true;
+      if (!force && (refreshInFlightRef.current || brokerActionInFlightRef.current)) {
+        return;
+      }
+      refreshInFlightRef.current = true;
+      if (!dashboardReadyRef.current) {
+        setDashboardLoadError(null);
+      }
+      try {
+        interface DashboardBootstrapPayload {
+          serverHydratedFromSupabase?: boolean;
+          health: HealthStatus;
+          riskStatus: RiskStatus;
+          aiSettings: AiSettings;
+          autoPaper: { armed: boolean; status?: string };
+          dashboardSource?: DashboardAccountSource;
+          paperTrades: { trades: PaperTrade[]; activeTrades: PaperTrade[] };
+          signals: SignalRecord[];
+          proposals: AssistedProposal[];
+          analytics: AnalyticsSummary;
+          activity: ActivityEvent[];
+          brokersCatalog: BrokerCatalogItem[];
+          brokerAccounts: {
+            activeAccountId: string | null;
+            autoExecuteBrokerDemo?: boolean;
+            accounts: ManagedBrokerAccountPublic[];
+          };
+          brokerOrders: BrokerOrderRecord[];
+          android?: {
+            devices?: AndroidDevicePublic[];
+            analyses?: AndroidScreenAnalysisRecord[];
+            actions?: AndroidActionQueueItem[];
+          };
+          assets?: AssetDefinition[];
+        }
+
+        let bootstrap: DashboardBootstrapPayload | null = null;
+        try {
+          const candidate = await apiRequest<DashboardBootstrapPayload>('/api/dashboard/bootstrap', {
+            headers: authHeaders,
+          });
+          if (candidate && candidate.health && candidate.riskStatus && candidate.analytics) {
+            bootstrap = candidate;
+          }
+        } catch (bootstrapErr) {
+          const msg = bootstrapErr instanceof Error ? bootstrapErr.message : '';
+          // Only fall back to individual core endpoints if /api/dashboard/bootstrap is missing (404)
+          if (!msg.includes('404')) {
+            throw bootstrapErr;
+          }
+        }
+
+        if (bootstrap) {
+          serverHydratedFromSupabaseRef.current = Boolean(bootstrap.serverHydratedFromSupabase);
+          setHealth(bootstrap.health);
+          setMode(bootstrap.health.mode);
+          setRiskStatus(bootstrap.riskStatus);
+          setAiSettings(bootstrap.aiSettings);
+          setAutoArmed(Boolean(bootstrap.autoPaper?.armed));
+          setAutoStatus(bootstrap.autoPaper?.status || 'WAITING FOR OPPORTUNITY');
+          setBrokerCatalog(Array.isArray(bootstrap.brokersCatalog) ? bootstrap.brokersCatalog : []);
+          setBrokerAccounts(
+            Array.isArray(bootstrap.brokerAccounts?.accounts)
+              ? bootstrap.brokerAccounts.accounts.filter(Boolean)
+              : []
+          );
+          setActiveBrokerAccountId(bootstrap.brokerAccounts?.activeAccountId ?? null);
+          setAutoBrokerExecution(
+            Boolean(bootstrap.brokerAccounts?.autoExecuteBrokerDemo) && !bootstrap.riskStatus?.emergencyStop
+          );
+          const nextOrders = Array.isArray(bootstrap.brokerOrders) ? bootstrap.brokerOrders : [];
+          setBrokerOrders(nextOrders);
+          setPaperTrades(Array.isArray(bootstrap.paperTrades?.trades) ? bootstrap.paperTrades.trades : []);
+          setActiveTrades(Array.isArray(bootstrap.paperTrades?.activeTrades) ? bootstrap.paperTrades.activeTrades : []);
+          const nextSignals = Array.isArray(bootstrap.signals) ? bootstrap.signals : [];
+          setSignals(nextSignals);
+          setProposals(Array.isArray(bootstrap.proposals) ? bootstrap.proposals : []);
+          setAnalytics(bootstrap.analytics);
+          setActivity(Array.isArray(bootstrap.activity) ? bootstrap.activity : []);
+          setAndroidDevices(Array.isArray(bootstrap.android?.devices) ? bootstrap.android.devices : []);
+          setAndroidAnalyses(Array.isArray(bootstrap.android?.analyses) ? bootstrap.android.analyses : []);
+          setAndroidActions(Array.isArray(bootstrap.android?.actions) ? bootstrap.android.actions : []);
+          if (!assetsLoadedRef.current && Array.isArray(bootstrap.assets) && bootstrap.assets.length > 0) {
+            setAssets(bootstrap.assets);
+          }
+          if (
+            !userTouchedDashboardSourceRef.current &&
+            (bootstrap.dashboardSource === 'paper' ||
+              bootstrap.dashboardSource === 'mt5' ||
+              bootstrap.dashboardSource === 'iq_option')
+          ) {
+            let storedSource: string | null = null;
+            try {
+              storedSource = localStorage.getItem('novatrade_dashboard_source');
+            } catch {
+              storedSource = null;
+            }
+            if (!storedSource) {
+              setDashboardSource(bootstrap.dashboardSource);
+            }
+          }
+          if (nextSignals[0]) {
+            setCurrentAnalysis((prev) => prev ?? nextSignals[0]);
+          }
+          dashboardReadyRef.current = true;
+          setDashboardLoadError(null);
+          setDashboardReady(true);
+
+          if (force) {
+            await syncLiveBrokerAndAssets(true, nextOrders);
+          } else {
+            void syncLiveBrokerAndAssets(false, nextOrders);
+          }
+          return;
+        }
+
+        // Legacy fallback when /api/dashboard/bootstrap returns 404
+        const [
+          healthRes,
+          riskRes,
+          aiRes,
+          autoRes,
+          catalogRes,
+          accountsRes,
+          brokerOrdersRes,
+          tradesRes,
+          signalsRes,
+          proposalsRes,
+          analyticsRes,
+          activityRes,
+          androidDevicesRes,
+          androidAnalysesRes,
+          androidActionsRes,
+        ] = await Promise.all([
+          apiRequest<HealthStatus>('/api/health', { headers: authHeaders }),
+          apiRequest<RiskStatus>('/api/risk/status', { headers: authHeaders }),
+          apiRequest<{ settings: AiSettings }>('/api/ai/settings', { headers: authHeaders }),
+          apiRequest<{ armed: boolean; status?: string }>('/api/auto-paper/status', { headers: authHeaders }),
+          apiRequest<{ brokers: BrokerCatalogItem[] }>('/api/brokers/catalog', { headers: authHeaders }),
+          apiRequest<{
+            activeAccountId: string | null;
+            autoExecuteBrokerDemo?: boolean;
+            accounts: ManagedBrokerAccountPublic[];
+          }>('/api/brokers/accounts', { headers: authHeaders }),
+          apiRequest<{ orders: BrokerOrderRecord[] }>('/api/brokers/orders', { headers: authHeaders }),
+          apiRequest<{ trades: PaperTrade[]; activeTrades: PaperTrade[] }>('/api/paper-trades', { headers: authHeaders }),
+          apiRequest<{ signals: SignalRecord[] }>('/api/signals', { headers: authHeaders }),
+          apiRequest<{ proposals: AssistedProposal[] }>('/api/assisted/proposals', { headers: authHeaders }),
+          apiRequest<AnalyticsSummary>('/api/analytics', { headers: authHeaders }),
+          apiRequest<{ events: ActivityEvent[] }>('/api/activity', { headers: authHeaders }),
+          apiRequest<{ devices: AndroidDevicePublic[] }>('/api/android/devices', { headers: authHeaders }).catch(() => ({
+            devices: [],
+          })),
+          apiRequest<{ analyses: AndroidScreenAnalysisRecord[] }>('/api/android/analyses', { headers: authHeaders }).catch(
+            () => ({ analyses: [] })
+          ),
+          apiRequest<{ actions: AndroidActionQueueItem[] }>('/api/android/actions', { headers: authHeaders }).catch(() => ({
+            actions: [],
+          })),
+        ]);
+
+        setHealth(healthRes);
+        setMode(healthRes.mode);
+        setRiskStatus(riskRes);
+        setAiSettings(aiRes.settings);
+        setAutoArmed(autoRes.armed);
+        setAutoStatus(autoRes.status || 'WAITING FOR OPPORTUNITY');
+        setBrokerCatalog(Array.isArray(catalogRes?.brokers) ? catalogRes.brokers : []);
+        setBrokerAccounts(Array.isArray(accountsRes?.accounts) ? accountsRes.accounts.filter(Boolean) : []);
+        setActiveBrokerAccountId(accountsRes?.activeAccountId ?? null);
+        setAutoBrokerExecution(Boolean(accountsRes?.autoExecuteBrokerDemo) && !riskRes?.emergencyStop);
+        setBrokerOrders(brokerOrdersRes.orders);
+        setPaperTrades(tradesRes.trades);
+        setActiveTrades(tradesRes.activeTrades);
+        setSignals(signalsRes.signals);
+        setProposals(proposalsRes.proposals);
+        setAnalytics(analyticsRes);
+        setActivity(activityRes.events);
+        setAndroidDevices(Array.isArray(androidDevicesRes?.devices) ? androidDevicesRes.devices : []);
+        setAndroidAnalyses(Array.isArray(androidAnalysesRes?.analyses) ? androidAnalysesRes.analyses : []);
+        setAndroidActions(Array.isArray(androidActionsRes?.actions) ? androidActionsRes.actions : []);
+        if (signalsRes.signals[0]) {
+          setCurrentAnalysis((prev) => prev ?? signalsRes.signals[0]);
+        }
+        dashboardReadyRef.current = true;
+        setDashboardLoadError(null);
+        setDashboardReady(true);
+
+        if (force) {
+          await syncLiveBrokerAndAssets(true, brokerOrdersRes.orders);
+        } else {
+          void syncLiveBrokerAndAssets(false, brokerOrdersRes.orders);
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Unable to reach NovaTrade API.';
+        if (!dashboardReadyRef.current) {
+          setDashboardLoadError(sanitizeErrorMessage(message, 'Unable to load your NovaTrade IQ dashboard.'));
+        } else {
+          pushToast('error', 'Connection Issue', message);
+        }
+      } finally {
+        refreshInFlightRef.current = false;
+      }
+    },
+    [authHeaders, pushToast, syncLiveBrokerAndAssets]
+  );
+
+  // Hydrate Supabase workspace client-side only if server did not already hydrate from Supabase
   useEffect(() => {
+    if (!dashboardReady || serverHydratedFromSupabaseRef.current) return;
     if (!profile || profile.authMode !== 'supabase' || !supabaseAccessToken) return;
     let active = true;
     fetchUserWorkspaceFromSupabase(profile.id).then(async (workspace) => {
@@ -448,24 +732,113 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [profile?.id, profile?.authMode, supabaseAccessToken, authHeaders, refreshPlatformState]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [dashboardReady, profile?.id, profile?.authMode, supabaseAccessToken, authHeaders, refreshPlatformState]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const loadCandles = useCallback(async (symbol: string, timeframe: Timeframe) => {
-    setCandleLoading(true);
-    setCandleError(null);
-    try {
-      const res = await apiRequest<CandleFeedResponse>(
-        `/api/market/candles?symbol=${encodeURIComponent(symbol)}&timeframe=${timeframe}&limit=140`,
-        { headers: authHeaders }
-      );
-      setCandleFeed(res);
-    } catch (err) {
-      setCandleError(err instanceof Error ? err.message : 'Failed to load candles.');
-      setCandleFeed(null);
-    } finally {
-      setCandleLoading(false);
+  const prevConnectedBrokerKeyRef = useRef<string>('');
+  const inflightCatalogueRef = useRef<Promise<void> | null>(null);
+
+  const loadMarketsCatalogue = useCallback(async () => {
+    if (inflightCatalogueRef.current) {
+      return inflightCatalogueRef.current;
     }
+    setCatalogueLoading(true);
+    setCatalogueError(null);
+    const task = (async () => {
+      try {
+        const timeoutSignal =
+          typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+            ? AbortSignal.timeout(35_000)
+            : undefined;
+        const cat = await apiRequest<UnifiedMarketsCatalogueResponse>('/api/markets/catalogue', {
+          headers: authHeaders,
+          ...(timeoutSignal ? { signal: timeoutSignal } : {}),
+        });
+        if (!cat || !Array.isArray(cat.brokers) || !Array.isArray(cat.instruments)) {
+          throw new Error('Broker catalogue endpoint returned an invalid response payload.');
+        }
+        setUnifiedCatalogue(cat);
+      } catch (err) {
+        const isTimeout =
+          err instanceof Error &&
+          (err.name === 'TimeoutError' ||
+            err.name === 'AbortError' ||
+            /timed out|aborted due to timeout/i.test(err.message));
+        setCatalogueError(
+          isTimeout
+            ? 'Broker market catalogue request timed out. Please refresh markets to retry.'
+            : err instanceof Error
+              ? err.message
+              : 'Unable to retrieve broker market catalogues.'
+        );
+      } finally {
+        inflightCatalogueRef.current = null;
+        setCatalogueLoading(false);
+      }
+    })();
+    inflightCatalogueRef.current = task;
+    return task;
   }, [authHeaders]);
+
+  const activeChartBrokerAccountId = useMemo(() => {
+    if (marketBrokerFilter === 'reference') return null;
+    const clean = selectedSymbol.trim().toUpperCase();
+    const list = unifiedCatalogue?.instruments || [];
+    if (marketRouteAccountId) {
+      const matchRoute = list.find((i) => i.accountId === marketRouteAccountId && i.symbol === clean);
+      if (matchRoute) return matchRoute.accountId;
+    }
+    if (marketBrokerFilter === 'iq_option' || marketBrokerFilter === 'mt5') {
+      const matchFilter = list.find((i) => i.brokerId === marketBrokerFilter && i.symbol === clean);
+      if (matchFilter) return matchFilter.accountId;
+    }
+    return null;
+  }, [unifiedCatalogue, marketRouteAccountId, marketBrokerFilter, selectedSymbol]);
+
+  const loadCandles = useCallback(
+    async (symbol: string, timeframe: Timeframe, accountIdOverride?: string | null) => {
+      setCandleLoading(true);
+      setCandleError(null);
+      const acctParam = accountIdOverride !== undefined ? accountIdOverride : activeChartBrokerAccountId;
+      try {
+        const res = await apiRequest<CandleFeedResponse>(
+          `/api/market/candles?symbol=${encodeURIComponent(symbol)}&timeframe=${timeframe}&limit=160${
+            acctParam ? `&accountId=${encodeURIComponent(acctParam)}` : ''
+          }`,
+          { headers: authHeaders }
+        );
+        setCandleFeed(res);
+      } catch (err) {
+        if (acctParam) {
+          try {
+            const fallback = await apiRequest<CandleFeedResponse>(
+              `/api/market/candles?symbol=${encodeURIComponent(symbol)}&timeframe=${timeframe}&limit=160`,
+              { headers: authHeaders }
+            );
+            setCandleFeed(fallback);
+            return;
+          } catch {
+            // Fall through to error message from broker feed
+          }
+        }
+        setCandleError(err instanceof Error ? err.message : 'Failed to load candles.');
+        setCandleFeed((prev) =>
+          prev
+            ? {
+                ...prev,
+                ok: false,
+                streamStatus: 'DISCONNECTED',
+                marketStatus: 'UNAVAILABLE',
+                isStale: true,
+                error: err instanceof Error ? err.message : 'Failed to load candles.',
+              }
+            : null
+        );
+      } finally {
+        setCandleLoading(false);
+      }
+    },
+    [authHeaders, activeChartBrokerAccountId]
+  );
 
   useEffect(() => {
     if (!profile) return;
@@ -476,29 +849,81 @@ export default function App() {
     return () => clearInterval(timer);
   }, [profile?.id, refreshPlatformState]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Live price & candle refresh loop on Live Markets
   useEffect(() => {
     if (!profile) return;
-    void loadCandles(selectedSymbol, selectedTimeframe);
-    const liveFeedTimer = setInterval(() => {
-      if (activeNav === 'live-markets' || activeNav === 'overview') {
-        void loadCandles(selectedSymbol, selectedTimeframe);
-      }
-    }, 12_000);
-    return () => clearInterval(liveFeedTimer);
-  }, [profile?.id, selectedSymbol, selectedTimeframe, activeNav, loadCandles]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (activeNav === 'live-markets') {
+      void loadMarketsCatalogue();
+    }
+  }, [profile?.id, activeNav, loadMarketsCatalogue]);
 
-  const selectedAssetMeta = useMemo(
+  const connectedBrokerKey = useMemo(
     () =>
-      assets.find((a) => a.symbol === selectedSymbol) || {
-        symbol: selectedSymbol,
-        name: selectedSymbol,
+      brokerAccounts
+        .filter((a) => a?.connected)
+        .map((a) => `${a.id}:${a.brokerId}:${a.externalAccountId || ''}:${a.accountType || ''}`)
+        .sort()
+        .join('|'),
+    [brokerAccounts]
+  );
+
+  useEffect(() => {
+    if (!profile) {
+      prevConnectedBrokerKeyRef.current = '';
+      return;
+    }
+    if (prevConnectedBrokerKeyRef.current !== connectedBrokerKey) {
+      const hadPrev = prevConnectedBrokerKeyRef.current !== '';
+      prevConnectedBrokerKeyRef.current = connectedBrokerKey;
+      if (connectedBrokerKey || hadPrev) {
+        void loadMarketsCatalogue();
+      }
+    }
+  }, [profile?.id, connectedBrokerKey, loadMarketsCatalogue]);
+
+  useEffect(() => {
+    setMarketValidation(null);
+  }, [selectedSymbol, marketRouteAccountId, manualStakeDraft, marketExpiryDraft]);
+
+  const selectedAssetMeta = useMemo(() => {
+    const clean = selectedSymbol.trim().toUpperCase();
+    const matchedUnified =
+      (activeChartBrokerAccountId
+        ? unifiedCatalogue?.instruments.find((i) => i.accountId === activeChartBrokerAccountId && i.symbol === clean)
+        : null) ||
+      unifiedCatalogue?.instruments.find((i) => i.symbol === clean);
+    if (matchedUnified) {
+      return {
+        symbol: matchedUnified.symbol,
+        name: matchedUnified.name || matchedUnified.symbol,
+        category: (
+          matchedUnified.assetClass === 'COMMODITY'
+            ? 'COMMODITY'
+            : matchedUnified.assetClass === 'CRYPTO'
+              ? 'CRYPTO'
+              : matchedUnified.assetClass === 'STOCKS'
+                ? 'STOCKS'
+                : matchedUnified.assetClass === 'CFD'
+                  ? 'CFD'
+                  : 'FX'
+        ) as AssetDefinition['category'],
+        instrumentType: matchedUnified.assetClass,
+        decimals: matchedUnified.digits ?? 5,
+        binaryOptionsOfferedByBroker:
+          matchedUnified.brokerId === 'iq_option' && matchedUnified.open,
+        mt5OfferedByBroker:
+          matchedUnified.brokerId === 'mt5' && matchedUnified.open,
+      };
+    }
+    return (
+      assets.find((a) => a.symbol === clean) || {
+        symbol: clean,
+        name: clean,
         category: 'FX' as const,
         instrumentType: 'FOREX' as const,
-        decimals: 5,
-      },
-    [assets, selectedSymbol]
-  );
+        decimals: clean.includes('JPY') ? 3 : 5,
+      }
+    );
+  }, [assets, unifiedCatalogue, activeChartBrokerAccountId, selectedSymbol]);
 
   const groupedAssets = useMemo(() => {
     const list = assets.length > 0 ? assets : [selectedAssetMeta];
@@ -506,8 +931,238 @@ export default function App() {
       FOREX: list.filter((a) => a.instrumentType === 'FOREX'),
       CRYPTO: list.filter((a) => a.instrumentType === 'CRYPTO'),
       COMMODITY: list.filter((a) => a.instrumentType === 'COMMODITY'),
+      STOCKS: list.filter((a) => a.instrumentType === 'STOCKS'),
+      CFD: list.filter((a) => a.instrumentType === 'CFD'),
     };
   }, [assets, selectedAssetMeta]);
+
+  // Genuine real-time server-authoritative SSE market stream on Markets + initial sync on Overview/Scanner once ready
+  useEffect(() => {
+    if (!profile || !dashboardReady) return;
+
+    if (activeNav !== 'live-markets') {
+      if (activeNav === 'overview' || activeNav === 'scanner') {
+        void loadCandles(selectedSymbol, selectedTimeframe, activeChartBrokerAccountId);
+      }
+      return;
+    }
+
+    let cancelled = false;
+    let activeAbort: AbortController | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let attempt = 0;
+
+    setCandleLoading(true);
+    setCandleError(null);
+    setCandleFeed((prev) =>
+      prev && (prev.symbol !== selectedSymbol || prev.timeframe !== selectedTimeframe) ? null : prev
+    );
+
+    const apiBase = (import.meta.env.VITE_API_URL || '').trim().replace(/\/$/, '');
+    const assetHint =
+      selectedAssetMeta.instrumentType !== 'BINARY' ? `&assetClass=${encodeURIComponent(selectedAssetMeta.instrumentType)}` : '';
+    const acctQuery = activeChartBrokerAccountId ? `&accountId=${encodeURIComponent(activeChartBrokerAccountId)}` : '';
+    const streamUrl = `${apiBase}/api/market/stream?symbol=${encodeURIComponent(selectedSymbol)}&timeframe=${selectedTimeframe}&limit=160${acctQuery}${assetHint}`;
+
+    const connectStream = async () => {
+      if (cancelled) return;
+      activeAbort = new AbortController();
+      try {
+        const session = await getActiveSession();
+        const headers: Record<string, string> = {
+          Accept: 'text/event-stream',
+          ...authHeaders,
+        };
+        if (session?.access_token) {
+          headers.Authorization = `Bearer ${session.access_token}`;
+        }
+
+        const res = await fetch(streamUrl, {
+          headers,
+          signal: activeAbort.signal,
+        });
+
+        if (!res.ok || !res.body) {
+          throw new Error(`Market stream unavailable (HTTP ${res.status})`);
+        }
+
+        attempt = 0;
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let currentEvent = 'message';
+        let dataLines: string[] = [];
+
+        const dispatchEvent = (evtName: string, rawJson: string) => {
+          if (!rawJson.trim()) return;
+          try {
+            const payload = JSON.parse(rawJson) as Record<string, unknown>;
+            if (evtName === 'snapshot') {
+              const snap = payload as unknown as CandleFeedResponse;
+              setCandleFeed(snap);
+              setCandleLoading(false);
+              setCandleError(snap.ok ? null : snap.error || 'Live market feed unavailable.');
+            } else if (evtName === 'candle_update') {
+              const bar = payload.candle as Candle | undefined;
+              if (!bar) return;
+              setCandleFeed((prev) => {
+                const prevCandles = prev?.candles ? [...prev.candles] : [];
+                const last = prevCandles[prevCandles.length - 1];
+                if (!last || bar.time > last.time) {
+                  prevCandles.push(bar);
+                } else if (bar.time === last.time) {
+                  prevCandles[prevCandles.length - 1] = bar;
+                }
+                const trimmed = prevCandles.slice(-180);
+                return {
+                  ...(prev ?? {
+                    ok: true,
+                    symbol: selectedSymbol,
+                    instrumentType: selectedAssetMeta.instrumentType,
+                    timeframe: selectedTimeframe,
+                    latencyMs: 0,
+                  }),
+                  ok: true,
+                  candles: trimmed,
+                  currentPrice: typeof payload.currentPrice === 'number' ? payload.currentPrice : bar.close,
+                  priceChangePct: typeof payload.priceChangePct === 'number' ? payload.priceChangePct : prev?.priceChangePct ?? null,
+                  provider: typeof payload.provider === 'string' ? payload.provider : prev?.provider || 'Live Feed',
+                  feedSourceKind: (payload.feedSourceKind as CandleFeedResponse['feedSourceKind']) ?? prev?.feedSourceKind,
+                  executionSeparated: true,
+                  marketStatus: (payload.marketStatus as CandleFeedResponse['marketStatus']) ?? 'LIVE',
+                  streamStatus: (payload.streamStatus as CandleFeedResponse['streamStatus']) ?? 'LIVE',
+                  isStale: Boolean(payload.isStale),
+                  fetchedAt: typeof payload.fetchedAt === 'string' ? payload.fetchedAt : new Date().toISOString(),
+                  lastBarAt: typeof payload.lastBarAt === 'string' ? payload.lastBarAt : prev?.lastBarAt ?? null,
+                  lastUpdateAt: typeof payload.lastUpdateAt === 'string' ? payload.lastUpdateAt : new Date().toISOString(),
+                  overlays: (payload.overlays as CandleFeedResponse['overlays']) ?? prev?.overlays,
+                  srLevels: (payload.srLevels as CandleFeedResponse['srLevels']) ?? prev?.srLevels,
+                  error: undefined,
+                };
+              });
+              setCandleLoading(false);
+              setCandleError(null);
+            } else if (evtName === 'status') {
+              const nextStreamStatus = (payload.streamStatus as CandleFeedResponse['streamStatus']) ?? 'DISCONNECTED';
+              const errMsg = typeof payload.error === 'string' ? payload.error : undefined;
+              setCandleFeed((prev) => ({
+                ...(prev ?? {
+                  ok: false,
+                  symbol: selectedSymbol,
+                  instrumentType: selectedAssetMeta.instrumentType,
+                  timeframe: selectedTimeframe,
+                  candles: [],
+                  currentPrice: null,
+                  priceChangePct: null,
+                  lastBarAt: null,
+                  latencyMs: 0,
+                }),
+                ok: Boolean(payload.ok),
+                provider: typeof payload.provider === 'string' ? payload.provider : prev?.provider || 'unavailable',
+                feedSourceKind: (payload.feedSourceKind as CandleFeedResponse['feedSourceKind']) ?? prev?.feedSourceKind,
+                executionSeparated: true,
+                marketStatus: (payload.marketStatus as CandleFeedResponse['marketStatus']) ?? 'UNAVAILABLE',
+                streamStatus: nextStreamStatus,
+                isStale: Boolean(payload.isStale ?? nextStreamStatus !== 'LIVE'),
+                fetchedAt: typeof payload.fetchedAt === 'string' ? payload.fetchedAt : new Date().toISOString(),
+                lastUpdateAt: typeof payload.lastUpdateAt === 'string' ? payload.lastUpdateAt : prev?.lastUpdateAt ?? null,
+                error: errMsg,
+              }));
+              setCandleLoading(false);
+              if (errMsg && nextStreamStatus === 'DISCONNECTED') {
+                setCandleError(errMsg);
+              }
+            }
+          } catch {
+            // Ignore malformed SSE JSON payload
+          }
+        };
+
+        while (!cancelled) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split(/\r?\n/);
+          buffer = lines.pop() ?? '';
+          for (const line of lines) {
+            if (line === '') {
+              if (dataLines.length > 0) {
+                dispatchEvent(currentEvent, dataLines.join('\n'));
+                currentEvent = 'message';
+                dataLines = [];
+              }
+            } else if (line.startsWith(':')) {
+              // SSE keepalive comment
+            } else if (line.startsWith('event:')) {
+              currentEvent = line.slice(6).trim();
+            } else if (line.startsWith('data:')) {
+              dataLines.push(line.slice(5).trimStart());
+            }
+          }
+        }
+        if (!cancelled) {
+          throw new Error('Live stream connection closed.');
+        }
+      } catch (err) {
+        if (cancelled || activeAbort?.signal.aborted) return;
+        const msg = err instanceof Error ? err.message : 'Live market stream disconnected.';
+        setCandleLoading(false);
+        setCandleError(msg);
+        setCandleFeed((prev) =>
+          prev
+            ? {
+                ...prev,
+                ok: false,
+                streamStatus: 'DISCONNECTED',
+                isStale: true,
+                error: msg,
+              }
+            : {
+                ok: false,
+                symbol: selectedSymbol,
+                instrumentType: selectedAssetMeta.instrumentType,
+                timeframe: selectedTimeframe,
+                candles: [],
+                currentPrice: null,
+                priceChangePct: null,
+                provider: 'unavailable',
+                marketStatus: 'UNAVAILABLE',
+                streamStatus: 'DISCONNECTED',
+                fetchedAt: new Date().toISOString(),
+                lastBarAt: null,
+                lastUpdateAt: null,
+                latencyMs: 0,
+                isStale: true,
+                error: msg,
+              }
+        );
+        const delayMs = Math.min(15_000, 1_000 * Math.pow(2, Math.min(4, attempt)));
+        attempt += 1;
+        reconnectTimer = setTimeout(() => {
+          void connectStream();
+        }, delayMs);
+      }
+    };
+
+    void connectStream();
+
+    return () => {
+      cancelled = true;
+      if (activeAbort) activeAbort.abort();
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+    };
+  }, [
+    profile?.id,
+    dashboardReady,
+    activeNav,
+    selectedSymbol,
+    selectedTimeframe,
+    activeChartBrokerAccountId,
+    selectedAssetMeta.instrumentType,
+    authHeaders,
+    streamRestartNonce,
+    loadCandles,
+  ]);
 
   async function handleRunAnalysis() {
     setBusy(true);
@@ -899,17 +1554,20 @@ export default function App() {
     [analytics?.startingVirtualBalance, authHeaders, autoArmed, mode, profile, riskStatus]
   );
 
-  async function handleSaveBrokerAccount(input: {
-    accountId?: string;
-    brokerId: BrokerId;
-    label: string;
-    environment?: 'demo' | 'real';
-    externalAccountId?: string | null;
-    credentials: Record<string, string>;
-  }): Promise<ManagedBrokerAccountPublic> {
+  async function handleSaveBrokerAccount(
+    input: {
+      accountId?: string;
+      brokerId: BrokerId;
+      label: string;
+      environment?: 'demo' | 'real';
+      externalAccountId?: string | null;
+      credentials: Record<string, string>;
+    },
+    options?: { skipRefresh?: boolean }
+  ): Promise<ManagedBrokerAccountPublic> {
     setBusy(true);
     try {
-      const targetEnv = input.brokerId === 'mt5' && input.environment === 'real' ? 'real' : 'demo';
+      const targetEnv = input.environment === 'real' ? 'real' : 'demo';
       const res = await apiRequest<{ account?: ManagedBrokerAccountPublic; error?: string; message?: string }>('/api/brokers/accounts', {
         method: 'POST',
         headers: authHeaders,
@@ -921,12 +1579,14 @@ export default function App() {
           sanitizeErrorMessage(res?.error ?? res?.message, 'Unable to save broker account: invalid server response.')
         );
       }
-      pushToast(
-        'success',
-        'Broker Account Saved',
-        `${account.label || input.label || 'Broker Account'} saved securely (${account.environment.toUpperCase()}).`
-      );
-      await refreshPlatformState();
+      if (!options?.skipRefresh) {
+        pushToast(
+          'success',
+          'Broker Account Saved',
+          `${account.label || input.label || 'Broker Account'} saved securely (${account.environment.toUpperCase()}).`
+        );
+        await refreshPlatformState();
+      }
       return account;
     } finally {
       setBusy(false);
@@ -978,9 +1638,25 @@ export default function App() {
       pushToast('error', 'Broker Connection Failed', msg);
       throw new Error(msg);
     }
-    if (brokerActionInFlightRef.current) return;
+    if (brokerActionInFlightRef.current) {
+      const msg = 'Another broker connection request is already in progress. Please wait for it to finish and retry.';
+      console.warn('[NovaTrade] broker_connect_skipped_in_flight');
+      pushToast('warning', 'Connection Already Running', msg);
+      throw new Error(msg);
+    }
+    const targetAccount = brokerAccounts.find((a) => a.id === accountId);
+    const isIqAccount = targetAccount?.brokerId === 'iq_option';
+    const fallbackError = isIqAccount
+      ? 'IQ Option connector is offline or not configured. Your account has not been connected.'
+      : targetAccount?.brokerId === 'mt5'
+        ? 'MT5 gateway is offline / not configured. Your account has not been connected.'
+        : 'Broker connector is offline / not configured. Your account has not been connected.';
     brokerActionInFlightRef.current = true;
     setBusy(true);
+    console.info('[NovaTrade] broker_connect_request_start', {
+      brokerId: targetAccount?.brokerId || 'unknown',
+      route: '/api/brokers/accounts/:accountId/connect',
+    });
     try {
       const res = await apiRequest<{
         account?: ManagedBrokerAccountPublic;
@@ -996,27 +1672,99 @@ export default function App() {
       });
       const account = res?.account;
       if (!account || typeof account !== 'object') {
-        throw new Error(
-          sanitizeErrorMessage(
-            res?.error ?? res?.message,
-            'MT5 gateway is offline / not configured. Your account has not been connected.'
-          )
-        );
+        throw new Error(sanitizeErrorMessage(res?.error ?? res?.message, fallbackError));
       }
       if (account.connected !== true) {
-        throw new Error(
-          sanitizeErrorMessage(
-            account.lastError,
-            'MT5 gateway is offline / not configured. Your account has not been connected.'
-          )
-        );
+        throw new Error(sanitizeErrorMessage(account.lastError ?? res?.error ?? res?.message, fallbackError));
       }
-      pushToast('success', 'Broker Demo Connected', `${account.label || 'Broker Account'} · ${account.accountType || 'DEMO'}`);
+      console.info('[NovaTrade] broker_connect_request_complete', {
+        brokerId: account.brokerId,
+        connected: account.connected,
+        accountType: account.accountType,
+      });
+      pushToast(
+        'success',
+        account.brokerId === 'iq_option' ? 'IQ Option Connected' : 'Broker Demo Connected',
+        `${account.label || 'Broker Account'} · ${account.accountType || 'DEMO'}`
+      );
       brokerActionInFlightRef.current = false;
       await refreshPlatformState(true);
+      void loadMarketsCatalogue();
     } catch (err) {
-      const msg = sanitizeErrorMessage(err, 'MT5 gateway is offline / not configured. Your account has not been connected.');
-      pushToast('error', 'Broker Connection Failed', msg);
+      const msg = sanitizeErrorMessage(err, fallbackError);
+      const needsWalletSelection =
+        isIqAccount &&
+        /(select.*practice|wallet.*selection|dual_wallet_selection_required|multiple_practice_wallets|mode unverified)/i.test(msg);
+      if (needsWalletSelection) {
+        console.info('[NovaTrade] iq_connect_wallet_selection_required', {
+          brokerId: targetAccount?.brokerId || 'iq_option',
+        });
+        pushToast(
+          'info',
+          'IQ Option Authenticated — Select PRACTICE Wallet',
+          'Select your PRACTICE wallet below to verify your account and enable trading.'
+        );
+        brokerActionInFlightRef.current = false;
+        await refreshPlatformState(true);
+        return;
+      }
+      console.warn('[NovaTrade] broker_connect_request_failed', {
+        brokerId: targetAccount?.brokerId || 'unknown',
+        error: msg,
+      });
+      pushToast('error', isIqAccount ? 'IQ Option Connection Failed' : 'Broker Connection Failed', msg);
+      brokerActionInFlightRef.current = false;
+      await refreshPlatformState(true);
+      throw new Error(msg);
+    } finally {
+      brokerActionInFlightRef.current = false;
+      setBusy(false);
+    }
+  }
+
+  async function handleSelectIqWallet(
+    accountId: string,
+    balanceId: string,
+    mode: 'PRACTICE' | 'REAL' = 'PRACTICE'
+  ) {
+    if (mode === 'REAL') {
+      const msg = 'Real-money wallet selection and trading are disabled unconditionally. Select a PRACTICE wallet.';
+      pushToast('error', 'REAL-Money Trading Blocked', msg);
+      throw new Error(msg);
+    }
+    if (!accountId || !balanceId) {
+      const msg = 'Missing IQ Option account or wallet identifier.';
+      pushToast('error', 'Wallet Selection Failed', msg);
+      throw new Error(msg);
+    }
+    if (brokerActionInFlightRef.current) {
+      const msg = 'Another broker request is already in progress. Please wait for it to finish and retry.';
+      pushToast('warning', 'Action Already Running', msg);
+      throw new Error(msg);
+    }
+    brokerActionInFlightRef.current = true;
+    setBusy(true);
+    try {
+      const res = await apiRequest<{ account?: ManagedBrokerAccountPublic; error?: string; message?: string }>(
+        `/api/brokers/accounts/${accountId}/select-wallet`,
+        {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({ balanceId, mode: 'PRACTICE' }),
+        }
+      );
+      const account = res?.account;
+      pushToast(
+        'success',
+        'PRACTICE Wallet Verified',
+        `${account?.label || 'IQ Option'} · PRACTICE wallet ready for analysis & demo execution.`
+      );
+      brokerActionInFlightRef.current = false;
+      await refreshPlatformState(true);
+      void loadMarketsCatalogue();
+    } catch (err) {
+      const msg = sanitizeErrorMessage(err, 'Unable to verify selected PRACTICE wallet.');
+      pushToast('error', 'Wallet Verification Failed', msg);
       brokerActionInFlightRef.current = false;
       await refreshPlatformState(true);
       throw new Error(msg);
@@ -1078,6 +1826,9 @@ export default function App() {
       );
       brokerActionInFlightRef.current = false;
       await refreshPlatformState(true);
+      if (account.connected === true) {
+        void loadMarketsCatalogue();
+      }
     } catch (err) {
       pushToast('error', 'Health & Balance Sync Failed', sanitizeErrorMessage(err, 'Unable to sync broker account.'));
       brokerActionInFlightRef.current = false;
@@ -1125,11 +1876,15 @@ export default function App() {
   async function handleReconcileBrokerOrders(accountId?: string) {
     setBusy(true);
     try {
+      lastAutoReconcileAtRef.current = Date.now();
       const res = await apiRequest<{ updatedCount: number; orders: BrokerOrderRecord[] }>('/api/brokers/orders/reconcile', {
         method: 'POST',
         headers: authHeaders,
         body: JSON.stringify(accountId ? { accountId } : {}),
       });
+      if (Array.isArray(res?.orders)) {
+        setBrokerOrders(res.orders);
+      }
       pushToast('info', 'Orders Reconciled', `Checked broker statuses (${res.updatedCount} updated).`);
       await refreshPlatformState();
       return res;
@@ -1301,10 +2056,18 @@ export default function App() {
           : res.order.environment === 'real'
             ? 'Real'
             : 'Demo';
+      const isRejected = res.order.status === 'REJECTED' || res.order.status === 'CANCELLED';
+      const isPendingReconciliation = res.order.status === 'PENDING_RECONCILIATION';
       pushToast(
-        res.duplicatePrevented ? 'warning' : 'success',
-        res.duplicatePrevented ? 'Duplicate Order Prevented' : `${resolvedMode} ${direction} Sent`,
-        `${res.order.brokerName}: ${res.order.mappedSymbol} (${res.order.status})`
+        isRejected ? 'error' : isPendingReconciliation || res.duplicatePrevented ? 'warning' : 'success',
+        isRejected
+          ? 'Broker Order Rejected'
+          : isPendingReconciliation
+            ? 'Pending Reconciliation'
+            : res.duplicatePrevented
+              ? 'Duplicate Order Prevented'
+              : `${resolvedMode} ${direction} Sent`,
+        `${res.order.brokerName}: ${res.order.mappedSymbol} (${res.order.status}) — ${res.order.note || 'No additional note'}`
       );
       await refreshPlatformState();
     } catch (err) {
@@ -1456,6 +2219,7 @@ export default function App() {
   }
 
   const handleSelectDashboardSource = useCallback((source: DashboardAccountSource) => {
+    userTouchedDashboardSourceRef.current = true;
     setDashboardSource(source);
     try {
       localStorage.setItem('novatrade_dashboard_source', source);
@@ -1508,25 +2272,66 @@ export default function App() {
   const iqAccountMode: 'PRACTICE' | 'REAL' | 'UNVERIFIED' | 'DISCONNECTED' = useMemo(() => {
     const acctType = (iqAccount?.accountType || '').trim().toUpperCase();
     const statusType = (brokerStatus?.accountType || '').trim().toUpperCase();
-    if (acctType === 'UNVERIFIED' || statusType === 'UNVERIFIED') {
+    if (
+      acctType === 'UNVERIFIED' ||
+      statusType === 'UNVERIFIED' ||
+      iqAccount?.status === 'MODE UNVERIFIED' ||
+      brokerStatus?.accountVerified === false && Boolean(brokerStatus?.diagnostics?.authenticated)
+    ) {
       return 'UNVERIFIED';
+    }
+    if (brokerStatus?.diagnostics?.rateLimited || iqAccount?.status === 'GATEWAY RATE LIMITED') {
+      return 'DISCONNECTED';
+    }
+    // Prefer fresh connector snapshot when available so switching Practice <-> Real updates immediately
+    if (brokerStatus?.connected && (statusType === 'PRACTICE' || statusType === 'REAL')) {
+      return statusType;
+    }
+    if (iqAccount?.connected && (acctType === 'PRACTICE' || acctType === 'REAL')) {
+      return acctType;
     }
     const isConnected = Boolean((iqAccount && iqAccount.connected) || brokerStatus?.connected);
     if (!isConnected) return 'DISCONNECTED';
-    const verifiedType =
-      (iqAccount?.connected && (acctType === 'PRACTICE' || acctType === 'REAL') ? acctType : '') ||
-      (brokerStatus?.connected && (statusType === 'PRACTICE' || statusType === 'REAL') ? statusType : '');
-    if (verifiedType === 'PRACTICE') return 'PRACTICE';
-    if (verifiedType === 'REAL') return 'REAL';
     return 'UNVERIFIED';
   }, [iqAccount, brokerStatus]);
 
+  const iqActiveAccountId = useMemo(() => {
+    if (iqAccountMode !== 'PRACTICE' && iqAccountMode !== 'REAL') return null;
+    if (brokerStatus?.connected && brokerStatus.externalAccountId) {
+      return brokerStatus.externalAccountId;
+    }
+    if (iqAccount?.connected && iqAccount.externalAccountId) {
+      return iqAccount.externalAccountId;
+    }
+    return null;
+  }, [iqAccountMode, brokerStatus, iqAccount]);
+
+  const iqAvailableWallets = useMemo(() => {
+    if (Array.isArray(iqAccount?.availableWallets) && iqAccount.availableWallets.length > 0) {
+      return iqAccount.availableWallets;
+    }
+    if (Array.isArray(brokerStatus?.availableWallets) && brokerStatus.availableWallets.length > 0) {
+      return brokerStatus.availableWallets;
+    }
+    if (Array.isArray(iqAccount?.diagnostics?.availableWallets) && iqAccount.diagnostics.availableWallets.length > 0) {
+      return iqAccount.diagnostics.availableWallets;
+    }
+    if (Array.isArray(brokerStatus?.diagnostics?.availableWallets) && brokerStatus.diagnostics.availableWallets.length > 0) {
+      return brokerStatus.diagnostics.availableWallets;
+    }
+    return [];
+  }, [iqAccount, brokerStatus]);
+
   const iqAccountModeLabel =
-    iqAccountMode === 'DISCONNECTED'
-      ? iqAccount || brokerStatus?.connectorConfigured
-        ? 'Disconnected'
-        : 'Not Configured'
-      : iqAccountMode;
+    iqAccountMode === 'UNVERIFIED'
+      ? 'Account Not Verified'
+      : iqAccountMode === 'REAL'
+        ? 'REAL (Blocked)'
+        : iqAccountMode === 'DISCONNECTED'
+          ? iqAccount || brokerStatus?.connectorConfigured
+            ? 'Disconnected'
+            : 'Not Configured'
+          : iqAccountMode;
 
   // MT5 and IQ Option specific order segmentation and metrics
   const mt5Orders = useMemo(() => {
@@ -1642,6 +2447,7 @@ export default function App() {
       localStorage.removeItem(LOCAL_PROFILE_KEY);
     }
     setProfileMenuOpen(false);
+    resetWorkspaceClientState();
     setProfile(null);
   }
 
@@ -1651,6 +2457,7 @@ export default function App() {
         onComplete={async (session) => {
           if (session?.user) {
             setSupabaseAccessToken(session.access_token);
+            authProfileUserIdRef.current = session.user.id;
             const p = await loadSupabaseProfile(session.user.id, session.user.email || '');
             setProfile(p);
           }
@@ -1662,8 +2469,16 @@ export default function App() {
 
   if (!authReady) {
     return (
-      <div className="min-h-screen bg-[#F8FAFC] dark:bg-[#060A13] flex items-center justify-center text-sm text-slate-500 dark:text-slate-400">
-        Initializing NovaTrade AI workspace...
+      <div className="min-h-screen bg-[#F8FAFC] dark:bg-[#060A13] flex items-center justify-center p-4 transition-colors">
+        <div role="status" className={`${CARD_SURFACE} max-w-sm w-full p-6 space-y-4 text-center`}>
+          <div className="flex justify-center">
+            <NovaLogo />
+          </div>
+          <div className="flex items-center justify-center gap-2.5 text-sm font-medium text-slate-700 dark:text-slate-200">
+            <Loader2 className="h-4 w-4 animate-spin text-blue-600 dark:text-indigo-400" />
+            <span>Initializing NovaTrade IQ workspace...</span>
+          </div>
+        </div>
       </div>
     );
   }
@@ -1675,6 +2490,7 @@ export default function App() {
         systemPrefersDark={systemPrefersDark}
         onChangeTheme={setThemePreference}
         onAuthenticatedLocal={(email, displayName) => {
+          resetWorkspaceClientState();
           const local: UserProfile = {
             id: 'local-research-session',
             email,
@@ -1688,6 +2504,89 @@ export default function App() {
           setProfile(local);
         }}
       />
+    );
+  }
+
+  if (!dashboardReady) {
+    return (
+      <div className="min-h-screen bg-[#F8FAFC] dark:bg-[#060A13] text-slate-900 dark:text-slate-100 flex items-center justify-center p-4 relative transition-colors">
+        <div className="pointer-events-none fixed inset-0 bg-[radial-gradient(ellipse_at_top_right,rgba(37,99,235,0.06),transparent_50%)] dark:bg-[radial-gradient(ellipse_at_top_right,rgba(79,70,229,0.14),transparent_48%),radial-gradient(ellipse_at_bottom_left,rgba(37,99,235,0.08),transparent_48%)]" />
+        <div
+          role={dashboardLoadError ? 'alert' : 'status'}
+          aria-live="polite"
+          className={`${CARD_SURFACE} relative z-10 max-w-md w-full p-6 sm:p-7 space-y-5`}
+        >
+          <div className="flex items-center justify-between gap-3">
+            <NovaLogo />
+            <span className="text-[11px] font-mono uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              {dashboardLoadError ? 'Load Error' : 'Syncing'}
+            </span>
+          </div>
+
+          {dashboardLoadError ? (
+            <div className="space-y-4">
+              <div className="rounded-xl border border-red-300 dark:border-red-800/70 bg-red-50 dark:bg-red-950/35 p-4 flex items-start gap-3">
+                <ShieldAlert className="h-5 w-5 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <p className="text-sm font-semibold text-red-900 dark:text-red-200">
+                    Unable to Load Dashboard Data
+                  </p>
+                  <p className="text-xs text-red-700 dark:text-red-300 leading-relaxed">
+                    {dashboardLoadError}
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => void refreshPlatformState()}
+                  className="flex-1 min-h-11 rounded-xl bg-blue-600 hover:bg-blue-500 dark:bg-indigo-600 dark:hover:bg-indigo-500 px-4 py-2 text-xs font-semibold text-white inline-flex items-center justify-center gap-2 transition-colors"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  Retry Loading Dashboard
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSignOut}
+                  className="min-h-11 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#070C17] hover:bg-slate-50 dark:hover:bg-slate-800 px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors"
+                >
+                  Sign Out
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              <div className="flex items-start gap-3">
+                <Loader2 className="h-5 w-5 animate-spin text-blue-600 dark:text-indigo-400 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                    Loading NovaTrade IQ Dashboard...
+                  </p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                    Retrieving verified account balances, risk limits, broker sessions, and order history before rendering your workspace.
+                  </p>
+                </div>
+              </div>
+
+              <div className="space-y-2 pt-1">
+                {[
+                  'Account Balances & Portfolio Analytics',
+                  'Risk Guard Status & AI Engine State',
+                  'Broker Sessions (IQ Option & MT5) & Orders',
+                ].map((label) => (
+                  <div
+                    key={label}
+                    className="flex items-center justify-between rounded-xl border border-slate-200/80 dark:border-slate-800/80 bg-slate-50/90 dark:bg-[#070C17] px-3.5 py-2.5 text-xs"
+                  >
+                    <span className="text-slate-700 dark:text-slate-300">{label}</span>
+                    <span className="inline-block h-2 w-12 rounded-full bg-slate-200 dark:bg-slate-800 animate-pulse" />
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
     );
   }
 
@@ -1715,6 +2614,12 @@ export default function App() {
       : themePreference === 'dark'
         ? 'text-indigo-400'
         : 'text-yellow-600 dark:text-yellow-400';
+  const activeSidebarBroker = brokerAccounts.find((a) => a.id === activeBrokerAccountId) ?? null;
+  const sidebarExecutionLabel = activeSidebarBroker?.connected
+    ? activeSidebarBroker.brokerId === 'iq_option'
+      ? `IQ ${activeSidebarBroker.accountType || activeSidebarBroker.environment.toUpperCase()}`
+      : `MT5 ${activeSidebarBroker.environment.toUpperCase()}`
+    : 'Paper Simulator';
 
   return (
     <div className="min-h-screen bg-[#F8FAFC] dark:bg-[#060A13] text-slate-900 dark:text-slate-100 flex overflow-x-hidden relative transition-colors">
@@ -1761,7 +2666,7 @@ export default function App() {
         <div className="p-4 border-t border-slate-200/80 dark:border-slate-800/80 text-[11px] text-slate-500 dark:text-slate-400 space-y-1.5">
           <div className="flex items-center justify-between">
             <span>Execution</span>
-            <span className="font-medium text-slate-700 dark:text-slate-200">Paper Only</span>
+            <span className="font-medium text-slate-700 dark:text-slate-200">{sidebarExecutionLabel}</span>
           </div>
           <div className="flex items-center justify-between">
             <span>AI Loop</span>
@@ -2209,6 +3114,12 @@ export default function App() {
                         ? `MetaTrader 5 · ${mt5AccountModeLabel}`
                         : `IQ Option · ${iqAccountModeLabel}`}
                   </span>
+                  {brokerSyncing && !brokerStatus && (dashboardSource === 'mt5' || dashboardSource === 'iq_option') && (
+                    <span className="inline-flex items-center gap-1 text-[10px] text-blue-600 dark:text-indigo-400">
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      Syncing live status...
+                    </span>
+                  )}
                 </div>
               </div>
 
@@ -2735,24 +3646,33 @@ export default function App() {
                         <Wallet className="h-3.5 w-3.5 text-slate-400" />
                       </div>
                       {(() => {
-                        const rawBal = iqAccount?.balance ?? brokerStatus?.balance;
+                        const isVerifiedConnected =
+                          (iqAccountMode === 'PRACTICE' || iqAccountMode === 'REAL') &&
+                          Boolean(brokerStatus?.connected || iqAccount?.connected);
+                        const rawBal = isVerifiedConnected
+                          ? (brokerStatus?.connected ? brokerStatus.balance : null) ??
+                            (iqAccount?.connected ? iqAccount.balance : null)
+                          : null;
                         const validBal = typeof rawBal === 'number' && Number.isFinite(rawBal) ? rawBal : null;
-                        const isConnected = Boolean(brokerStatus?.connected || iqAccount?.connected);
                         return (
                           <>
                             <p className="mt-2 text-xl sm:text-2xl font-semibold font-mono tabular-nums text-slate-900 dark:text-white">
                               {validBal != null
                                 ? `$${validBal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-                                : isConnected
-                                  ? 'Unavailable'
-                                  : '—'}
+                                : iqAccountMode === 'UNVERIFIED'
+                                  ? 'Not Verified'
+                                  : isVerifiedConnected
+                                    ? 'Unavailable'
+                                    : '—'}
                             </p>
                             <p className="mt-1 text-[11px] text-slate-500">
-                              {!isConnected || iqAccountMode === 'DISCONNECTED'
-                                ? 'Account not connected'
-                                : validBal == null
-                                  ? 'Broker balance unavailable'
-                                  : `Connected ${iqAccountMode} Balance (${iqAccount?.currency ?? brokerStatus?.currency ?? 'USD'})`}
+                              {iqAccountMode === 'UNVERIFIED'
+                                ? 'Account Not Verified'
+                                : !isVerifiedConnected
+                                  ? 'Account not connected'
+                                  : validBal == null
+                                    ? 'Broker balance unavailable'
+                                    : `Connected ${iqAccountMode} Balance (${(brokerStatus?.connected ? brokerStatus.currency : null) ?? iqAccount?.currency ?? 'USD'})${iqActiveAccountId ? ` · Wallet ••••${iqActiveAccountId.slice(-4)}` : ''}`}
                             </p>
                           </>
                         );
@@ -2765,24 +3685,33 @@ export default function App() {
                         <TrendingUp className="h-3.5 w-3.5 text-slate-400" />
                       </div>
                       {(() => {
-                        const rawEq = iqAccount?.equity ?? brokerStatus?.equity ?? iqAccount?.balance ?? brokerStatus?.balance;
+                        const isVerifiedConnected =
+                          (iqAccountMode === 'PRACTICE' || iqAccountMode === 'REAL') &&
+                          Boolean(brokerStatus?.connected || iqAccount?.connected);
+                        const rawEq = isVerifiedConnected
+                          ? (brokerStatus?.connected ? (brokerStatus.equity ?? brokerStatus.balance) : null) ??
+                            (iqAccount?.connected ? (iqAccount.equity ?? iqAccount.balance) : null)
+                          : null;
                         const validEq = typeof rawEq === 'number' && Number.isFinite(rawEq) ? rawEq : null;
-                        const isConnected = Boolean(brokerStatus?.connected || iqAccount?.connected);
                         return (
                           <>
                             <p className="mt-2 text-xl sm:text-2xl font-semibold font-mono tabular-nums text-slate-900 dark:text-white">
                               {validEq != null
                                 ? `$${validEq.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-                                : isConnected
-                                  ? 'Unavailable'
-                                  : '—'}
+                                : iqAccountMode === 'UNVERIFIED'
+                                  ? 'Not Verified'
+                                  : isVerifiedConnected
+                                    ? 'Unavailable'
+                                    : '—'}
                             </p>
                             <p className="mt-1 text-[11px] text-slate-500">
-                              {!isConnected || iqAccountMode === 'DISCONNECTED'
-                                ? 'No active equity'
-                                : validEq == null
-                                  ? 'Broker equity unavailable'
-                                  : `Synced Equity (${iqAccount?.currency ?? brokerStatus?.currency ?? 'USD'})`}
+                              {iqAccountMode === 'UNVERIFIED'
+                                ? 'Account Not Verified'
+                                : !isVerifiedConnected
+                                  ? 'No active equity'
+                                  : validEq == null
+                                    ? 'Broker equity unavailable'
+                                    : `Synced Equity (${(brokerStatus?.connected ? brokerStatus.currency : null) ?? iqAccount?.currency ?? 'USD'})`}
                             </p>
                           </>
                         );
@@ -2835,43 +3764,139 @@ export default function App() {
                       </div>
                       <p
                         className={`mt-2 text-xl sm:text-2xl font-semibold ${
-                          brokerStatus?.connected || iqAccount?.connected ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-500 dark:text-slate-400'
+                          iqAccountMode === 'UNVERIFIED'
+                            ? 'text-red-600 dark:text-red-400'
+                            : (iqAccountMode === 'PRACTICE' || iqAccountMode === 'REAL') &&
+                                (brokerStatus?.connected || iqAccount?.connected)
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-slate-500 dark:text-slate-400'
                         }`}
                       >
-                        {brokerStatus?.connected || iqAccount?.connected ? 'CONNECTED' : 'DISCONNECTED'}
+                        {iqAccountMode === 'UNVERIFIED'
+                          ? 'NOT VERIFIED'
+                          : (iqAccountMode === 'PRACTICE' || iqAccountMode === 'REAL') &&
+                              (brokerStatus?.connected || iqAccount?.connected)
+                            ? 'CONNECTED'
+                            : 'DISCONNECTED'}
                       </p>
                       <p className="mt-1 text-[11px] text-slate-500 truncate">
-                        Mode: {iqAccountModeLabel}
+                        {iqAccountMode === 'UNVERIFIED'
+                          ? 'Account Not Verified'
+                          : `Mode: ${iqAccountModeLabel}${iqActiveAccountId ? ` · Wallet ••••${iqActiveAccountId.slice(-4)}` : ''}`}
                       </p>
                     </div>
                   </div>
 
                   {/* IQ Option Connection State Handling */}
-                  {!(brokerStatus?.connected || iqAccount?.connected) || iqAccountMode === 'UNVERIFIED' ? (
-                    <div className={`${CARD_SURFACE} p-6 text-center space-y-3`}>
-                      <div className="mx-auto w-12 h-12 rounded-2xl bg-amber-50 dark:bg-amber-950/40 flex items-center justify-center text-amber-600 dark:text-amber-400">
-                        <Cable className="h-6 w-6" />
-                      </div>
-                      <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-                        {iqAccountMode === 'UNVERIFIED'
-                          ? 'IQ Option Account Mode Unverified — Orders Blocked'
-                          : 'IQ Option is Not Connected'}
-                      </h3>
-                      <p className="text-xs text-slate-600 dark:text-slate-400 max-w-md mx-auto leading-relaxed">
-                        {iqAccountMode === 'UNVERIFIED'
-                          ? 'NovaTrade could not confirm whether your IQ Option session is in PRACTICE or REAL mode. Live orders are strictly blocked until mode verification succeeds.'
-                          : 'Connect the IQ Option connector in Broker Connections to synchronize your Practice or Real balance, inspect open assets, and monitor market feeds.'}
-                      </p>
-                      <div className="pt-2">
-                        <button
-                          type="button"
-                          onClick={() => setActiveNav('brokers')}
-                          className="min-h-11 rounded-xl bg-blue-600 hover:bg-blue-500 dark:bg-indigo-600 dark:hover:bg-indigo-500 px-5 py-2 text-xs font-semibold text-white shadow-sm transition-colors"
-                        >
-                          Configure IQ Option in Broker Connections
-                        </button>
-                      </div>
-                    </div>
+                  {!(brokerStatus?.connected || iqAccount?.connected) ||
+                  iqAccountMode === 'UNVERIFIED' ||
+                  iqAccountMode === 'DISCONNECTED' ? (
+                    (() => {
+                      const diagSource = iqAccount?.diagnostics || brokerStatus?.diagnostics || null;
+                      const formattedDiag = describeIqVerificationDiagnostics(
+                        diagSource,
+                        iqAccount?.lastError || brokerStatus?.message || null
+                      );
+                      return (
+                        <div className={`${CARD_SURFACE} p-6 text-center space-y-3`}>
+                          <div className="mx-auto w-12 h-12 rounded-2xl bg-amber-50 dark:bg-amber-950/40 flex items-center justify-center text-amber-600 dark:text-amber-400">
+                            <Cable className="h-6 w-6" />
+                          </div>
+                          <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+                            {iqAccountMode === 'UNVERIFIED'
+                              ? `Account Not Verified — Orders Blocked (${formattedDiag.headline})`
+                              : `IQ Option is Not Connected — ${formattedDiag.headline}`}
+                          </h3>
+                          <p className="text-xs text-slate-600 dark:text-slate-400 max-w-lg mx-auto leading-relaxed">
+                            {formattedDiag.detail}
+                          </p>
+                          {(formattedDiag.failureCode || formattedDiag.connectCount !== null) && (
+                            <div className="flex flex-wrap items-center justify-center gap-2 text-[11px] font-mono text-amber-800 dark:text-amber-300">
+                              {formattedDiag.failureCode && (
+                                <span className="rounded bg-amber-100 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800/70 px-2 py-0.5">
+                                  reason: {formattedDiag.failureCode}
+                                </span>
+                              )}
+                              {formattedDiag.connectCount !== null && (
+                                <span className="rounded bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 px-2 py-0.5 text-slate-700 dark:text-slate-300">
+                                  connectRequests: {formattedDiag.connectCount}
+                                </span>
+                              )}
+                            </div>
+                          )}
+
+                          {iqAccount?.id && iqAvailableWallets.length > 0 && (
+                            <div className="max-w-xl mx-auto pt-3 text-left space-y-2 border-t border-slate-200/80 dark:border-slate-800">
+                              <p className="text-xs font-semibold text-slate-900 dark:text-white">
+                                Available IQ Option Wallets — Explicit PRACTICE Selection Required
+                              </p>
+                              <div className="space-y-2">
+                                {iqAvailableWallets.map((w) => {
+                                  const isRealWallet = w.mode === 'REAL';
+                                  const isSelected = w.isActive && iqAccountMode === 'PRACTICE';
+                                  return (
+                                    <div
+                                      key={`${w.mode}:${w.balanceId}`}
+                                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-[#070C17] px-3 py-2 text-xs"
+                                    >
+                                      <div className="flex flex-wrap items-center gap-2">
+                                        <span
+                                          className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                                            isRealWallet
+                                              ? 'bg-red-500/15 text-red-700 dark:text-red-300'
+                                              : 'bg-blue-500/15 text-blue-700 dark:text-blue-300'
+                                          }`}
+                                        >
+                                          {w.mode}
+                                        </span>
+                                        <span className="font-mono text-slate-700 dark:text-slate-300">
+                                          Wallet ••••{w.balanceId.slice(-4)}
+                                        </span>
+                                        <span className="font-mono tabular-nums font-semibold text-slate-900 dark:text-white">
+                                          {typeof w.balance === 'number' && Number.isFinite(w.balance)
+                                            ? `${w.balance.toFixed(2)} ${w.currency || 'USD'}`
+                                            : w.currency || 'USD'}
+                                        </span>
+                                      </div>
+                                      {isRealWallet ? (
+                                        <span className="rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/35 px-2.5 py-1 text-[11px] font-semibold text-red-700 dark:text-red-300">
+                                          Blocked (Real-Money Disabled)
+                                        </span>
+                                      ) : isSelected ? (
+                                        <span className="rounded-lg border border-emerald-300 dark:border-emerald-800/70 bg-emerald-50 dark:bg-emerald-950/35 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                                          Selected PRACTICE
+                                        </span>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          disabled={busy}
+                                          onClick={() => {
+                                            void handleSelectIqWallet(iqAccount.id, w.balanceId, 'PRACTICE');
+                                          }}
+                                          className="rounded-lg bg-blue-600 hover:bg-blue-500 dark:bg-indigo-600 dark:hover:bg-indigo-500 disabled:opacity-50 px-3 py-1 text-[11px] font-semibold text-white transition-colors"
+                                        >
+                                          Select PRACTICE Wallet
+                                        </button>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+
+                          <div className="pt-2">
+                            <button
+                              type="button"
+                              onClick={() => setActiveNav('brokers')}
+                              className="min-h-11 rounded-xl bg-blue-600 hover:bg-blue-500 dark:bg-indigo-600 dark:hover:bg-indigo-500 px-5 py-2 text-xs font-semibold text-white shadow-sm transition-colors"
+                            >
+                              Configure IQ Option in Broker Connections
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })()
                   ) : (
                     <>
                       {/* IQ Option Live Positions & Execution Controls Grid */}
@@ -2883,18 +3908,18 @@ export default function App() {
                                 Active IQ Option Positions ({iqPositions.length})
                               </h3>
                               <p className="text-xs text-slate-500 dark:text-slate-400">
-                                Auto-Detected Mode: <strong className="text-slate-900 dark:text-white">{iqAccountMode}</strong> · Follows your active account mode inside IQ Option.
+                                Direct Session Mode: <strong className="text-slate-900 dark:text-white">{iqAccountModeLabel}</strong> · Explicit PRACTICE wallet verification without Android Companion.
                               </p>
                             </div>
                             <div className="flex items-center gap-2">
                               <span
                                 className={`text-[10px] font-mono px-2 py-1 rounded font-bold border ${
                                   iqAccountMode === 'REAL'
-                                    ? 'bg-emerald-100 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300 border-emerald-300/40'
+                                    ? 'bg-red-100 dark:bg-red-950/70 text-red-800 dark:text-red-300 border-red-300/40'
                                     : 'bg-blue-100 dark:bg-blue-950/70 text-blue-800 dark:text-blue-300 border-blue-300/40'
                                 }`}
                               >
-                                LIVE MODE: {iqAccountMode}
+                                {iqAccountMode === 'REAL' ? 'REAL: BLOCKED (SELECT PRACTICE)' : 'VERIFIED MODE: PRACTICE'}
                               </span>
                               {iqAccount?.id && (
                                 <button
@@ -2988,18 +4013,54 @@ export default function App() {
                           <div>
                             <h3 className="text-sm font-semibold text-slate-900 dark:text-white">IQ Option Controls</h3>
                             <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
-                              Mode is controlled inside IQ Option. NovaTrade verifies the active mode before every trade.
+                              Explicit PRACTICE wallet selection required. REAL-money trading stays blocked unconditionally.
                             </p>
+                            {iqAccount?.id && iqAvailableWallets.length > 0 && (
+                              <div className="mt-3 space-y-1.5">
+                                {iqAvailableWallets.map((w) => (
+                                  <div
+                                    key={`ctrl:${w.mode}:${w.balanceId}`}
+                                    className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#070C17] px-2.5 py-1.5 text-[11px]"
+                                  >
+                                    <span className="font-mono text-slate-700 dark:text-slate-300">
+                                      {w.mode} · ••••{w.balanceId.slice(-4)} (
+                                      {typeof w.balance === 'number' && Number.isFinite(w.balance)
+                                        ? `${w.balance.toFixed(2)} ${w.currency || 'USD'}`
+                                        : w.currency || 'USD'}
+                                      )
+                                    </span>
+                                    {w.mode === 'REAL' ? (
+                                      <span className="text-[10px] font-semibold text-red-600 dark:text-red-400">
+                                        Blocked
+                                      </span>
+                                    ) : w.isActive && iqAccountMode === 'PRACTICE' ? (
+                                      <span className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                                        Selected
+                                      </span>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        disabled={busy}
+                                        onClick={() => void handleSelectIqWallet(iqAccount.id, w.balanceId, 'PRACTICE')}
+                                        className="rounded bg-blue-600 hover:bg-blue-500 px-2 py-0.5 text-[10px] font-semibold text-white disabled:opacity-50"
+                                      >
+                                        Select
+                                      </button>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
                           </div>
                           <div className="space-y-2.5 mt-4">
-                            {iqAccount?.id && activeBrokerAccountId !== iqAccount.id && (
+                            {iqAccount?.id && iqAccountMode === 'PRACTICE' && activeBrokerAccountId !== iqAccount.id && (
                               <button
                                 type="button"
                                 disabled={busy}
                                 onClick={() => handleSelectActiveBrokerAccount(iqAccount.id)}
                                 className="w-full min-h-11 rounded-xl bg-emerald-600 hover:bg-emerald-500 py-2.5 px-4 text-xs font-semibold text-white transition-colors"
                               >
-                                Set IQ Option ({iqAccountMode}) as Execution Target
+                                Set IQ Option (PRACTICE) as Execution Target
                               </button>
                             )}
                             <button
@@ -3046,20 +4107,40 @@ export default function App() {
                           <div className="divide-y divide-slate-200/80 dark:divide-slate-800">
                             {iqOrders.slice(0, 10).map((ord: BrokerOrderRecord) => (
                               <div key={ord.id} className="py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-                                <div className="flex items-center gap-3">
-                                  <span
-                                    className={`font-semibold ${
-                                      ord.direction === 'CALL'
-                                        ? 'text-emerald-600 dark:text-emerald-400'
-                                        : 'text-red-600 dark:text-red-400'
-                                    }`}
-                                  >
-                                    {ord.direction}
-                                  </span>
-                                  <span className="font-semibold text-slate-900 dark:text-white">{ord.symbol}</span>
-                                  <span className="text-slate-500 dark:text-slate-400 font-mono">
-                                    ${ord.amount} · {ord.status}
-                                  </span>
+                                <div className="space-y-0.5">
+                                  <div className="flex flex-wrap items-center gap-2.5">
+                                    <span
+                                      className={`font-semibold ${
+                                        ord.direction === 'CALL'
+                                          ? 'text-emerald-600 dark:text-emerald-400'
+                                          : 'text-red-600 dark:text-red-400'
+                                      }`}
+                                    >
+                                      {ord.direction}
+                                    </span>
+                                    <span className="font-semibold text-slate-900 dark:text-white">{ord.symbol}</span>
+                                    <span
+                                      className={`font-mono ${
+                                        ord.status === 'PENDING_RECONCILIATION'
+                                          ? 'text-amber-600 dark:text-amber-400 font-semibold'
+                                          : ord.status === 'REJECTED' || ord.status === 'CANCELLED'
+                                            ? 'text-red-600 dark:text-red-400 font-semibold'
+                                            : ord.status === 'FILLED' || ord.status === 'CLOSED'
+                                              ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
+                                              : 'text-slate-500 dark:text-slate-400'
+                                      }`}
+                                    >
+                                      ${ord.amount} · {ord.status === 'PENDING_RECONCILIATION' ? 'PENDING RECONCILIATION' : ord.status}
+                                    </span>
+                                    {ord.brokerOrderId ? (
+                                      <span className="font-mono text-[11px] text-slate-400 dark:text-slate-500">
+                                        #{ord.brokerOrderId}
+                                      </span>
+                                    ) : null}
+                                  </div>
+                                  {ord.note && (ord.status === 'PENDING_RECONCILIATION' || ord.status === 'REJECTED' || ord.status === 'CANCELLED' || ord.reconciledAt) ? (
+                                    <p className="text-[11px] text-slate-500 dark:text-slate-400">{ord.note}</p>
+                                  ) : null}
                                 </div>
                                 <div className="font-mono tabular-nums text-slate-600 dark:text-slate-300 flex items-center gap-3">
                                   {ord.realizedPnl != null && (
@@ -3099,8 +4180,104 @@ export default function App() {
           )}
 
           {/* LIVE MARKETS TERMINAL */}
-          {activeNav === 'live-markets' && (
+          {activeNav === 'live-markets' && (() => {
+            const brokerSummaries = unifiedCatalogue?.brokers || [];
+            const rawBrokerInstruments: UnifiedMarketInstrument[] = unifiedCatalogue?.instruments || [];
+            const executableAccounts = brokerAccounts.filter((a) =>
+              Boolean(
+                a?.connected &&
+                  (a.environment === 'real'
+                    ? a?.capabilities?.liveOrderPlacementSupported
+                    : a?.capabilities?.demoOrderPlacementSupported)
+              )
+            );
+            const selectedRouteAccount = marketRouteAccountId
+              ? brokerAccounts.find((a) => a.id === marketRouteAccountId) || null
+              : null;
+
+            const searchClean = marketSearchQuery.trim().toLowerCase();
+            const showReferenceCatalogue = marketBrokerFilter === 'reference';
+
+            const relevantSummaries =
+              marketBrokerFilter === 'iq_option' || marketBrokerFilter === 'mt5'
+                ? brokerSummaries.filter((b) => b.brokerId === marketBrokerFilter)
+                : brokerSummaries;
+            const tabBrokerInstruments = rawBrokerInstruments.filter((inst) => {
+              if (marketBrokerFilter === 'iq_option' || marketBrokerFilter === 'mt5') {
+                return inst.brokerId === marketBrokerFilter;
+              }
+              return true;
+            });
+            const relevantBrokerErrors = relevantSummaries.filter(
+              (b) => b.source === 'CATALOGUE_ERROR' || (b.connected && Boolean(b.error))
+            );
+            const combinedCatalogueError = [
+              catalogueError,
+              ...relevantBrokerErrors.map((b) => `${b.brokerName}: ${b.error || 'Market catalogue unavailable.'}`),
+            ]
+              .filter(Boolean)
+              .join(' · ');
+            const hasConnectedBrokerInFilter =
+              relevantSummaries.some((b) => b.connected) ||
+              brokerAccounts.some(
+                (a) => a?.connected && (marketBrokerFilter === 'all' || a.brokerId === marketBrokerFilter)
+              );
+
+            const filteredBrokerInstruments = tabBrokerInstruments.filter((inst) => {
+              if (marketCategoryFilter !== 'ALL' && inst.assetClass !== marketCategoryFilter) {
+                return false;
+              }
+              if (marketStatusFilter === 'open' && !inst.open) return false;
+              if (marketStatusFilter === 'closed' && inst.open) return false;
+              if (searchClean) {
+                const hay = `${inst.symbol} ${inst.name} ${inst.category} ${inst.categories.join(' ')} ${inst.brokerName}`.toLowerCase();
+                if (!hay.includes(searchClean)) return false;
+              }
+              return true;
+            });
+
+            const filteredReferenceAssets = (assets.length > 0 ? assets : [selectedAssetMeta]).filter((a) => {
+              if (marketCategoryFilter !== 'ALL' && a.instrumentType !== marketCategoryFilter) return false;
+              if (searchClean) {
+                const hay = `${a.symbol} ${a.name} ${a.category} ${a.instrumentType}`.toLowerCase();
+                if (!hay.includes(searchClean)) return false;
+              }
+              return true;
+            });
+
+            // Smart Order Validation availability for currently chosen route account & selectedSymbol
+            const cleanSelectedSym = selectedSymbol.trim().toUpperCase();
+            const matchingRouteInstrument = selectedRouteAccount
+              ? rawBrokerInstruments.find(
+                  (i) => i.brokerId === selectedRouteAccount.brokerId && i.symbol === cleanSelectedSym
+                ) || null
+              : null;
+            const routeBrokerSummary = selectedRouteAccount
+              ? brokerSummaries.find((b) => b.brokerId === selectedRouteAccount.brokerId) || null
+              : null;
+
+            let routeAvailabilityReason: string | null = null;
+            if (selectedRouteAccount) {
+              if (!selectedRouteAccount.connected) {
+                routeAvailabilityReason = `${selectedRouteAccount.label} is not connected. Connect the broker session first.`;
+              } else if (selectedRouteAccount.brokerId === 'iq_option' && (selectedRouteAccount.accountType || '').toUpperCase() === 'REAL') {
+                routeAvailabilityReason = 'Real-money IQ Option execution is disabled unconditionally. Switch to a verified PRACTICE wallet.';
+              } else if (matchingRouteInstrument && !matchingRouteInstrument.open) {
+                routeAvailabilityReason = `Unavailable for order: ${cleanSelectedSym} is currently ${matchingRouteInstrument.status} on ${selectedRouteAccount.brokerName} (${matchingRouteInstrument.categories.join(', ')}).`;
+              } else if (
+                routeBrokerSummary &&
+                routeBrokerSummary.connected &&
+                routeBrokerSummary.count > 0 &&
+                !matchingRouteInstrument
+              ) {
+                routeAvailabilityReason = `Unavailable for order: ${cleanSelectedSym} is not listed in ${selectedRouteAccount.brokerName}'s live market catalogue.`;
+              }
+            }
+            const routeOrderBlockedByAvailability = Boolean(selectedRouteAccount && routeAvailabilityReason);
+
+            return (
             <div className="space-y-6">
+              {/* Top Controls */}
               <div className="flex flex-wrap items-center justify-between gap-4">
                 <div className="flex flex-wrap items-center gap-3">
                   <select
@@ -3109,7 +4286,7 @@ export default function App() {
                     className={`${SELECT_CLASS} sm:w-auto font-semibold`}
                   >
                     {groupedAssets.FOREX.length > 0 && (
-                      <optgroup label="Forex Pairs (FX Feed)">
+                      <optgroup label="Forex Reference Feed">
                         {groupedAssets.FOREX.map((a) => (
                           <option key={a.symbol} value={a.symbol}>
                             {a.symbol} — {a.name}
@@ -3118,7 +4295,7 @@ export default function App() {
                       </optgroup>
                     )}
                     {groupedAssets.CRYPTO.length > 0 && (
-                      <optgroup label="Cryptocurrencies (Spot Crypto)">
+                      <optgroup label="Cryptocurrencies Reference">
                         {groupedAssets.CRYPTO.map((a) => (
                           <option key={a.symbol} value={a.symbol}>
                             {a.symbol} — {a.name}
@@ -3127,7 +4304,7 @@ export default function App() {
                       </optgroup>
                     )}
                     {groupedAssets.COMMODITY.length > 0 && (
-                      <optgroup label="Commodities (Futures Feed)">
+                      <optgroup label="Commodities Reference">
                         {groupedAssets.COMMODITY.map((a) => (
                           <option key={a.symbol} value={a.symbol}>
                             {a.symbol} — {a.name}
@@ -3135,15 +4312,37 @@ export default function App() {
                         ))}
                       </optgroup>
                     )}
+                    {groupedAssets.STOCKS.length > 0 && (
+                      <optgroup label="Stocks Reference Feed">
+                        {groupedAssets.STOCKS.map((a) => (
+                          <option key={a.symbol} value={a.symbol}>
+                            {a.symbol} — {a.name}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    {groupedAssets.CFD.length > 0 && (
+                      <optgroup label="Indices & CFDs Reference">
+                        {groupedAssets.CFD.map((a) => (
+                          <option key={a.symbol} value={a.symbol}>
+                            {a.symbol} — {a.name}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    {rawBrokerInstruments.some((i) => i.symbol === selectedSymbol) &&
+                      !assets.some((a) => a.symbol === selectedSymbol) && (
+                        <option value={selectedSymbol}>{selectedSymbol} — Broker Symbol</option>
+                      )}
                   </select>
 
-                  <div className="flex rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100/80 dark:bg-[#070C17] p-1">
-                    {(['1m', '5m', '15m', '1h'] as Timeframe[]).map((tf) => (
+                  <div className="flex flex-wrap rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100/80 dark:bg-[#070C17] p-1">
+                    {(['1m', '5m', '15m', '30m', '1h', '4h'] as Timeframe[]).map((tf) => (
                       <button
                         key={tf}
                         type="button"
                         onClick={() => setSelectedTimeframe(tf)}
-                        className={`min-h-9 px-3 py-1.5 text-xs font-medium rounded-lg whitespace-nowrap transition-all ${
+                        className={`min-h-9 px-2.5 py-1.5 text-xs font-medium rounded-lg whitespace-nowrap transition-all ${
                           selectedTimeframe === tf
                             ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm border border-slate-200/80 dark:border-slate-700'
                             : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white border border-transparent'
@@ -3158,11 +4357,14 @@ export default function App() {
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    disabled={candleLoading}
-                    onClick={() => loadCandles(selectedSymbol, selectedTimeframe)}
+                    disabled={candleLoading || catalogueLoading}
+                    onClick={() => {
+                      void loadMarketsCatalogue();
+                      setStreamRestartNonce((n) => n + 1);
+                    }}
                     className="min-h-11 inline-flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0C1322] hover:bg-slate-50 dark:hover:bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap transition-colors"
                   >
-                    <RefreshCw className={`h-3.5 w-3.5 ${candleLoading ? 'animate-spin' : ''}`} /> Refresh
+                    <RefreshCw className={`h-3.5 w-3.5 ${candleLoading || catalogueLoading ? 'animate-spin' : ''}`} /> Refresh Markets
                   </button>
                   <button
                     type="button"
@@ -3175,26 +4377,372 @@ export default function App() {
                 </div>
               </div>
 
+              {/* Unified Multi-Broker Market Catalogue Browser */}
+              <div className={`${CARD_SURFACE} p-4 sm:p-5 space-y-4`}>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                      Unified Broker Markets Catalogue
+                    </h2>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Live instruments retrieved from connected IQ Option and MetaTrader 5 accounts with real market availability.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    {brokerSummaries.map((b) => {
+                      const isCatError = b.source === 'CATALOGUE_ERROR' || (b.connected && Boolean(b.error));
+                      return (
+                        <span
+                          key={b.brokerId}
+                          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-medium ${
+                            isCatError
+                              ? 'border-red-500/35 bg-red-500/10 text-red-700 dark:text-red-300'
+                              : b.connected
+                                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                                : 'border-slate-300 dark:border-slate-700 bg-slate-100/70 dark:bg-slate-900/60 text-slate-500 dark:text-slate-400'
+                          }`}
+                        >
+                          <span
+                            className={`h-1.5 w-1.5 rounded-full ${
+                              isCatError ? 'bg-red-500' : b.connected ? 'bg-emerald-500' : 'bg-slate-400'
+                            }`}
+                          />
+                          {b.brokerName}:{' '}
+                          {isCatError
+                            ? 'Catalogue Error'
+                            : b.connected
+                              ? `${b.openCount} open / ${b.count} total`
+                              : 'Disconnected'}
+                        </span>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Broker Tabs + Search + Status Filter */}
+                <div className="flex flex-col lg:flex-row lg:items-center gap-3">
+                  <div className="flex flex-wrap rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100/80 dark:bg-[#070C17] p-1 gap-1">
+                    {[
+                      { id: 'all' as const, label: `All Connected (${rawBrokerInstruments.length})` },
+                      {
+                        id: 'iq_option' as const,
+                        label: `IQ Option (${rawBrokerInstruments.filter((i) => i.brokerId === 'iq_option').length})`,
+                      },
+                      {
+                        id: 'mt5' as const,
+                        label: `MetaTrader 5 (${rawBrokerInstruments.filter((i) => i.brokerId === 'mt5').length})`,
+                      },
+                      { id: 'reference' as const, label: `Chart Feed (${assets.length})` },
+                    ].map((tab) => (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => setMarketBrokerFilter(tab.id)}
+                        className={`min-h-8 px-3 py-1 text-xs font-medium rounded-lg whitespace-nowrap transition-all ${
+                          marketBrokerFilter === tab.id
+                            ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm border border-slate-200/80 dark:border-slate-700'
+                            : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white border border-transparent'
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="relative flex-1 min-w-[200px]">
+                    <Search className="h-3.5 w-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={marketSearchQuery}
+                      onChange={(e) => setMarketSearchQuery(e.target.value)}
+                      placeholder="Search symbol, category, or broker (e.g. EURUSD, US30, BTC)..."
+                      className={`${INPUT_CLASS} pl-8 py-2 text-xs`}
+                    />
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    {(['all', 'open', 'closed'] as const).map((st) => (
+                      <button
+                        key={st}
+                        type="button"
+                        onClick={() => setMarketStatusFilter(st)}
+                        className={`min-h-8 rounded-lg border px-2.5 py-1 text-[11px] font-medium capitalize transition-colors ${
+                          marketStatusFilter === st
+                            ? 'border-blue-500/40 bg-blue-500/10 text-blue-700 dark:text-indigo-300'
+                            : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-400'
+                        }`}
+                      >
+                        {st === 'all' ? 'All Status' : st === 'open' ? 'Open Only' : 'Closed'}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Asset Class Category Tabs */}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(['ALL', 'FOREX', 'CRYPTO', 'COMMODITY', 'CFD', 'STOCKS', 'BINARY'] as const).map((cat) => (
+                    <button
+                      key={cat}
+                      type="button"
+                      onClick={() => setMarketCategoryFilter(cat)}
+                      className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                        marketCategoryFilter === cat
+                          ? 'border-slate-900 dark:border-indigo-400 bg-slate-900 dark:bg-indigo-500/20 text-white dark:text-indigo-200'
+                          : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:border-slate-300 dark:hover:border-slate-700'
+                      }`}
+                    >
+                      {cat}
+                    </button>
+                  ))}
+                </div>
+
+                {combinedCatalogueError && (tabBrokerInstruments.length > 0 || showReferenceCatalogue) && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50/70 dark:bg-red-950/30 px-3 py-2 text-xs text-red-700 dark:text-red-300">
+                    <span>{combinedCatalogueError}</span>
+                    <button
+                      type="button"
+                      onClick={() => void loadMarketsCatalogue()}
+                      className="rounded-lg border border-red-300 dark:border-red-800 px-2.5 py-1 text-[11px] font-medium hover:bg-red-100/70 dark:hover:bg-red-900/40"
+                    >
+                      Retry Catalogue
+                    </button>
+                  </div>
+                )}
+
+                {/* Broker Instrument Grid */}
+                {showReferenceCatalogue ? (
+                  <div className="space-y-2">
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Public Chart Reference Feed — external market-data symbols only (not broker-supported execution instruments).
+                    </p>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-2 max-h-56 overflow-y-auto pr-1">
+                      {filteredReferenceAssets.map((a) => {
+                        const isSelected = a.symbol === selectedSymbol;
+                        return (
+                          <button
+                            key={a.symbol}
+                            type="button"
+                            onClick={() => setSelectedSymbol(a.symbol)}
+                            className={`text-left rounded-xl border p-2.5 transition-all ${
+                              isSelected
+                                ? 'border-blue-500 dark:border-indigo-400 bg-blue-50/70 dark:bg-indigo-950/35'
+                                : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#070C17] hover:border-slate-300 dark:hover:border-slate-700'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="font-mono text-xs font-semibold text-slate-900 dark:text-white truncate">
+                                {a.symbol}
+                              </span>
+                              <span className="text-[10px] font-medium text-slate-500">FEED</span>
+                            </div>
+                            <p className="mt-0.5 text-[10px] text-slate-500 truncate">{a.instrumentType}</p>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : catalogueLoading && tabBrokerInstruments.length === 0 ? (
+                  <div className="flex items-center gap-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#070C17] p-4 text-xs text-slate-600 dark:text-slate-300">
+                    <RefreshCw className="h-4 w-4 animate-spin text-blue-600 dark:text-indigo-400 shrink-0" />
+                    <div>
+                      <p className="font-medium text-slate-900 dark:text-white">Loading broker market catalogue...</p>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Retrieving live supported instruments from connected broker accounts.
+                      </p>
+                    </div>
+                  </div>
+                ) : combinedCatalogueError && tabBrokerInstruments.length === 0 ? (
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50/70 dark:bg-red-950/30 p-4 text-xs text-red-700 dark:text-red-300">
+                    <div className="space-y-0.5">
+                      <p className="font-semibold">Unable to load broker market catalogue</p>
+                      <p className="text-[11px]">{combinedCatalogueError}</p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void loadMarketsCatalogue()}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-red-300 dark:border-red-800 bg-white/80 dark:bg-red-950/50 px-3 py-1.5 text-[11px] font-medium hover:bg-red-100/70 dark:hover:bg-red-900/50"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" /> Retry Catalogue
+                    </button>
+                  </div>
+                ) : !hasConnectedBrokerInFilter && tabBrokerInstruments.length === 0 ? (
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#070C17] p-4 text-xs text-slate-600 dark:text-slate-300">
+                    <div className="space-y-0.5">
+                      <p className="font-medium text-slate-900 dark:text-white">
+                        {marketBrokerFilter === 'iq_option'
+                          ? 'IQ Option is not connected'
+                          : marketBrokerFilter === 'mt5'
+                            ? 'MetaTrader 5 is not connected'
+                            : 'No broker account is connected'}
+                      </p>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Connect IQ Option or MetaTrader 5 in Brokers to load genuine broker-supported symbols, or switch to the Chart Feed tab for public reference charts.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setActiveNav('brokers')}
+                        className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                      >
+                        Open Brokers
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setMarketBrokerFilter('reference')}
+                        className="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                      >
+                        Chart Feed
+                      </button>
+                    </div>
+                  </div>
+                ) : tabBrokerInstruments.length === 0 ? (
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/60 dark:bg-amber-950/20 p-4 text-xs text-amber-800 dark:text-amber-300">
+                    <div className="space-y-0.5">
+                      <p className="font-medium">Broker returned an empty market catalogue</p>
+                      <p className="text-[11px]">
+                        Connected broker responded with 0 instruments. Try refreshing the catalogue.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void loadMarketsCatalogue()}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 dark:border-amber-800 px-3 py-1.5 text-[11px] font-medium hover:bg-amber-100/70 dark:hover:bg-amber-900/40"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" /> Refresh Catalogue
+                    </button>
+                  </div>
+                ) : filteredBrokerInstruments.length === 0 ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#070C17] p-4 text-xs text-slate-500 dark:text-slate-400">
+                    <span>No instruments match the current broker, category, status, and search filters.</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMarketCategoryFilter('ALL');
+                        setMarketStatusFilter('all');
+                        setMarketSearchQuery('');
+                      }}
+                      className="rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                    >
+                      Reset Filters
+                    </button>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2 max-h-64 overflow-y-auto pr-1">
+                    {filteredBrokerInstruments.map((inst) => {
+                      const isSelected =
+                        inst.symbol === selectedSymbol &&
+                        (!activeChartBrokerAccountId || inst.accountId === activeChartBrokerAccountId);
+                      const statusBadgeClass = inst.open
+                        ? 'text-emerald-700 dark:text-emerald-300 bg-emerald-500/10 border-emerald-500/30'
+                        : inst.status === 'SUSPENDED' || inst.status === 'UNAVAILABLE'
+                          ? 'text-red-700 dark:text-red-300 bg-red-500/10 border-red-500/30'
+                          : 'text-amber-700 dark:text-amber-300 bg-amber-500/10 border-amber-500/30';
+                      return (
+                        <button
+                          key={inst.id}
+                          type="button"
+                          onClick={() => {
+                            setSelectedSymbol(inst.symbol);
+                            if (inst.accountId) {
+                              setMarketRouteAccountId(inst.accountId);
+                            }
+                          }}
+                          className={`text-left rounded-xl border p-2.5 transition-all ${
+                            isSelected
+                              ? 'border-blue-500 dark:border-indigo-400 bg-blue-50/70 dark:bg-indigo-950/35'
+                              : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#070C17] hover:border-slate-300 dark:hover:border-slate-700'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono text-xs font-semibold text-slate-900 dark:text-white truncate">
+                              {inst.symbol}
+                            </span>
+                            <span className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold whitespace-nowrap ${statusBadgeClass}`}>
+                              {inst.status}
+                            </span>
+                          </div>
+                          <div className="mt-1 flex items-center justify-between gap-2 text-[10px] text-slate-500 dark:text-slate-400">
+                            <span className="truncate">
+                              {inst.brokerName} · {inst.assetClass}
+                            </span>
+                            <span className="font-mono truncate">{inst.categories.slice(0, 2).join('/')}</span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
               <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
                 <div className="xl:col-span-2 space-y-6">
                   <div className={`${CARD_SURFACE} p-5`}>
                     <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
                       <div>
-                        <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-                          {selectedAssetMeta.name} · {selectedAssetMeta.instrumentType}
-                        </h2>
-                        <p className="text-xs text-slate-500 dark:text-slate-400">
-                          Provider: {candleFeed?.provider || 'Checking...'} · Status:{' '}
-                          <span
-                            className={
-                              candleFeed?.marketStatus === 'OPEN' || candleFeed?.marketStatus === 'LIVE'
-                                ? 'text-emerald-600 dark:text-emerald-400 font-medium'
-                                : 'text-amber-600 dark:text-amber-400 font-medium'
-                            }
-                          >
-                            {candleFeed?.marketStatus || 'CONNECTING'}
-                          </span>{' '}
-                          · Updated {candleFeed?.fetchedAt ? new Date(candleFeed.fetchedAt).toLocaleTimeString() : '—'}
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                            {selectedAssetMeta.name} · {selectedAssetMeta.instrumentType}
+                          </h2>
+                          {/* MARKET TRADING STATUS BADGE */}
+                          {(() => {
+                            const mStatus = candleFeed?.marketStatus || 'LIVE';
+                            const isClosed = mStatus === 'MARKET_CLOSED' || mStatus === 'CLOSED' || mStatus === 'UNAVAILABLE';
+                            const mLabel = isClosed ? 'MARKET: CLOSED' : mStatus === 'DELAYED' ? 'MARKET: DELAYED' : 'MARKET: OPEN';
+                            const mBadgeCls = isClosed
+                              ? 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                              : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300';
+                            return (
+                              <span
+                                className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[10px] font-semibold tracking-wide ${mBadgeCls}`}
+                              >
+                                {mLabel}
+                              </span>
+                            );
+                          })()}
+
+                          {/* FEED CONNECTION STATUS BADGE */}
+                          {(() => {
+                            const sStatus = candleFeed?.streamStatus || (candleFeed ? 'LIVE' : 'DISCONNECTED');
+                            const feedLabel = sStatus === 'LIVE' ? 'FEED: LIVE' : sStatus === 'DELAYED' ? 'FEED: DELAYED' : 'FEED: DISCONNECTED';
+                            const feedBadgeCls =
+                              sStatus === 'LIVE'
+                                ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                                : sStatus === 'DELAYED'
+                                  ? 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                                  : 'border-red-500/35 bg-red-500/10 text-red-700 dark:text-red-300';
+                            const dotCls =
+                              sStatus === 'LIVE'
+                                ? 'bg-emerald-500 animate-pulse'
+                                : sStatus === 'DELAYED'
+                                  ? 'bg-amber-500'
+                                  : 'bg-red-500';
+                            return (
+                              <span
+                                className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[10px] font-semibold tracking-wide ${feedBadgeCls}`}
+                              >
+                                <span className={`h-1.5 w-1.5 rounded-full ${dotCls}`} />
+                                {feedLabel}
+                              </span>
+                            );
+                          })()}
+                        </div>
+                        <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                          Provider:{' '}
+                          <strong className="font-medium text-slate-700 dark:text-slate-200">
+                            {candleFeed?.provider || 'Connecting...'}
+                          </strong>{' '}
+                          · Last Update:{' '}
+                          <span className="font-mono tabular-nums">
+                            {candleFeed?.lastUpdateAt || candleFeed?.fetchedAt
+                              ? new Date(candleFeed.lastUpdateAt || candleFeed.fetchedAt).toLocaleTimeString()
+                              : '—'}
+                          </span>
+                        </p>
+                        <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                          {activeChartBrokerAccountId || candleFeed?.feedSourceKind === 'BROKER_FEED'
+                            ? 'Broker Market Feed — order execution availability is verified separately by the selected broker.'
+                            : 'External Market-Data Feed Only — live quotes from external feeds do not imply IQ Option or MT5 tradability.'}
                         </p>
                       </div>
                       <div className="text-right font-mono tabular-nums">
@@ -3223,7 +4771,13 @@ export default function App() {
                       timeframe={selectedTimeframe}
                       candles={candleFeed?.candles || []}
                       overlays={candleFeed?.overlays}
-                      indicators={currentAnalysis?.symbol === selectedSymbol ? currentAnalysis.indicators : null}
+                      indicators={
+                        currentAnalysis?.symbol === selectedSymbol && currentAnalysis?.timeframe === selectedTimeframe
+                          ? currentAnalysis.indicators
+                          : null
+                      }
+                      srLevels={candleFeed?.srLevels ?? null}
+                      streamStatus={candleFeed?.streamStatus}
                       decimals={selectedAssetMeta.decimals}
                       loading={candleLoading}
                       error={candleError}
@@ -3419,7 +4973,7 @@ export default function App() {
                   })()}
                 </div>
 
-                {/* Right Column: Modes & Quick Paper Ticket */}
+                {/* Right Column: Modes & Unified Execution Ticket */}
                 <div className="space-y-6">
                   <div className={`${CARD_SURFACE} p-5 space-y-4`}>
                     <div>
@@ -3537,48 +5091,222 @@ export default function App() {
                       </div>
                     )}
 
+                    {/* Unified Execution Routing & Smart Order Validation Ticket */}
                     <div className="border-t border-slate-200/80 dark:border-slate-800 pt-4 space-y-3">
-                      <p className="text-xs font-medium text-slate-700 dark:text-slate-300">Paper Trade Ticket (Simulation Only)</p>
-                      <div>
-                        <label className="block text-[11px] text-slate-500 mb-1">
-                          Stake Amount (Max ${riskStatus?.limits.maxTradeAmount ?? 100})
-                        </label>
-                        <input
-                          type="number"
-                          min={1}
-                          max={riskStatus?.limits.maxTradeAmount ?? 1000}
-                          value={manualStakeDraft}
-                          onChange={(e) => setManualStakeDraft(e.target.value)}
-                          className={`${INPUT_CLASS} font-mono tabular-nums`}
-                        />
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                          {selectedRouteAccount
+                            ? `${selectedRouteAccount.brokerName} Order Ticket`
+                            : 'Paper Trade Ticket (Simulation Only)'}
+                        </p>
+                        <span className="font-mono text-[11px] font-semibold text-slate-900 dark:text-white">
+                          {selectedSymbol}
+                        </span>
                       </div>
+
+                      <div>
+                        <label className="block text-[11px] text-slate-500 mb-1">Execution Destination</label>
+                        <select
+                          value={marketRouteAccountId}
+                          onChange={(e) => setMarketRouteAccountId(e.target.value)}
+                          className={SELECT_CLASS}
+                        >
+                          <option value="">NovaTrade Paper Simulator</option>
+                          {executableAccounts.map((a) => (
+                            <option key={a.id} value={a.id}>
+                              {a.label} ({a.brokerName} · {a.accountType || a.environment.toUpperCase()})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label className="block text-[11px] text-slate-500 mb-1">
+                            Stake (Max ${selectedRouteAccount ? Math.min(100, selectedRouteAccount.riskLimits.maxOrderAmount) : riskStatus?.limits.maxTradeAmount ?? 100})
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={riskStatus?.limits.maxTradeAmount ?? 1000}
+                            value={manualStakeDraft}
+                            onChange={(e) => setManualStakeDraft(e.target.value)}
+                            className={`${INPUT_CLASS} font-mono tabular-nums`}
+                          />
+                        </div>
+                        {selectedRouteAccount?.brokerId === 'iq_option' && (
+                          <div>
+                            <label className="block text-[11px] text-slate-500 mb-1">Expiry</label>
+                            <select
+                              value={marketExpiryDraft}
+                              onChange={(e) => setMarketExpiryDraft(e.target.value)}
+                              className={SELECT_CLASS}
+                            >
+                              <option value="60">1m (60s)</option>
+                              <option value="120">2m (120s)</option>
+                              <option value="180">3m (180s)</option>
+                              <option value="300">5m (300s)</option>
+                              <option value="900">15m (900s)</option>
+                            </select>
+                          </div>
+                        )}
+                      </div>
+
+                      {selectedRouteAccount && (
+                        <div className="space-y-2">
+                          <div
+                            className={`rounded-xl border px-3 py-2 text-[11px] ${
+                              routeAvailabilityReason
+                                ? 'border-red-300 dark:border-red-800/70 bg-red-50/70 dark:bg-red-950/30 text-red-700 dark:text-red-300'
+                                : matchingRouteInstrument?.open
+                                  ? 'border-emerald-300 dark:border-emerald-800/70 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
+                                  : 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/50 text-slate-600 dark:text-slate-300'
+                            }`}
+                          >
+                            {routeAvailabilityReason ? (
+                              <span className="font-medium">{routeAvailabilityReason}</span>
+                            ) : matchingRouteInstrument?.open ? (
+                              <span>
+                                <strong>{matchingRouteInstrument.symbol}</strong> is <strong>OPEN</strong> on{' '}
+                                {selectedRouteAccount.brokerName} ({matchingRouteInstrument.categories.join(', ')}).
+                              </span>
+                            ) : (
+                              <span>Run pre-flight availability check before sending an order.</span>
+                            )}
+                          </div>
+
+                          <button
+                            type="button"
+                            disabled={busy || marketValidating || !manualStakeDraft.trim() || parsedManualStake < 1}
+                            onClick={async () => {
+                              setMarketValidating(true);
+                              try {
+                                const ordType: BrokerOrderType =
+                                  selectedRouteAccount.brokerId === 'iq_option' ? 'BINARY_FIXED_EXPIRY' : 'MARKET';
+                                const check = await handleValidateBrokerOrder(
+                                  selectedRouteAccount.id,
+                                  selectedSymbol,
+                                  'CALL',
+                                  parsedManualStake,
+                                  ordType,
+                                  Number(marketExpiryDraft) || 60
+                                );
+                                setMarketValidation(check);
+                              } catch (err) {
+                                setMarketValidation({
+                                  valid: false,
+                                  compatible: false,
+                                  environment: selectedRouteAccount.environment,
+                                  symbol: selectedSymbol,
+                                  mappedSymbol: null,
+                                  direction: 'CALL',
+                                  orderType: selectedRouteAccount.brokerId === 'iq_option' ? 'BINARY_FIXED_EXPIRY' : 'MARKET',
+                                  amount: parsedManualStake,
+                                  normalizedVolume: null,
+                                  estimatedMargin: null,
+                                  freeMargin: null,
+                                  reason: err instanceof Error ? err.message : 'Pre-flight broker validation failed.',
+                                  source: 'CLIENT_VALIDATION',
+                                });
+                              } finally {
+                                setMarketValidating(false);
+                              }
+                            }}
+                            className="w-full min-h-9 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0C1322] px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
+                          >
+                            {marketValidating ? 'Checking Broker Availability...' : 'Check Broker Availability & Margin'}
+                          </button>
+
+                          {marketValidation && (
+                            <div
+                              className={`rounded-xl border px-3 py-2 text-[11px] ${
+                                marketValidation.valid
+                                  ? 'border-emerald-300 dark:border-emerald-800/70 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300'
+                                  : 'border-red-300 dark:border-red-800/70 bg-red-50/70 dark:bg-red-950/30 text-red-800 dark:text-red-300'
+                              }`}
+                            >
+                              <p className="font-semibold">
+                                [{marketValidation.source}] {marketValidation.valid ? 'VALIDATED' : 'REJECTED'}
+                              </p>
+                              <p>{marketValidation.reason}</p>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
                       <div className="grid grid-cols-2 gap-2">
                         <button
                           type="button"
-                          disabled={busy || !manualStakeDraft.trim() || parsedManualStake < 1}
-                          onClick={() => handleOpenManualPaperTrade(selectedSymbol, 'CALL', parsedManualStake)}
+                          disabled={
+                            busy ||
+                            !manualStakeDraft.trim() ||
+                            parsedManualStake < 1 ||
+                            routeOrderBlockedByAvailability ||
+                            (selectedRouteAccount != null && parsedManualStake > 100) ||
+                            (marketValidation != null && !marketValidation.valid)
+                          }
+                          onClick={() => {
+                            if (selectedRouteAccount) {
+                              const ordType: BrokerOrderType =
+                                selectedRouteAccount.brokerId === 'iq_option' ? 'BINARY_FIXED_EXPIRY' : 'MARKET';
+                              void handleExecuteBrokerDemoOrder(
+                                selectedRouteAccount.id,
+                                selectedSymbol,
+                                'CALL',
+                                parsedManualStake,
+                                ordType,
+                                selectedRouteAccount.brokerId === 'iq_option' ? Number(marketExpiryDraft) || 60 : undefined
+                              );
+                            } else {
+                              void handleOpenManualPaperTrade(selectedSymbol, 'CALL', parsedManualStake);
+                            }
+                          }}
                           className="min-h-11 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 py-2.5 text-xs font-semibold text-white transition-colors"
                         >
-                          Paper CALL
+                          {selectedRouteAccount ? `Broker BUY (${selectedRouteAccount.brokerId === 'iq_option' ? 'CALL' : 'MT5'})` : 'Paper CALL'}
                         </button>
                         <button
                           type="button"
-                          disabled={busy || !manualStakeDraft.trim() || parsedManualStake < 1}
-                          onClick={() => handleOpenManualPaperTrade(selectedSymbol, 'PUT', parsedManualStake)}
+                          disabled={
+                            busy ||
+                            !manualStakeDraft.trim() ||
+                            parsedManualStake < 1 ||
+                            routeOrderBlockedByAvailability ||
+                            (selectedRouteAccount != null && parsedManualStake > 100) ||
+                            (marketValidation != null && !marketValidation.valid)
+                          }
+                          onClick={() => {
+                            if (selectedRouteAccount) {
+                              const ordType: BrokerOrderType =
+                                selectedRouteAccount.brokerId === 'iq_option' ? 'BINARY_FIXED_EXPIRY' : 'MARKET';
+                              void handleExecuteBrokerDemoOrder(
+                                selectedRouteAccount.id,
+                                selectedSymbol,
+                                'PUT',
+                                parsedManualStake,
+                                ordType,
+                                selectedRouteAccount.brokerId === 'iq_option' ? Number(marketExpiryDraft) || 60 : undefined
+                              );
+                            } else {
+                              void handleOpenManualPaperTrade(selectedSymbol, 'PUT', parsedManualStake);
+                            }
+                          }}
                           className="min-h-11 rounded-xl bg-red-600 hover:bg-red-500 disabled:opacity-50 py-2.5 text-xs font-semibold text-white transition-colors"
                         >
-                          Paper PUT
+                          {selectedRouteAccount ? `Broker SELL (${selectedRouteAccount.brokerId === 'iq_option' ? 'PUT' : 'MT5'})` : 'Paper PUT'}
                         </button>
                       </div>
                       <p className="text-[11px] text-slate-500">
-                        Binary options contracts: {selectedAssetMeta.binaryOptionsOfferedByBroker ? 'Available via connected broker' : 'Disabled (no live broker feed)'}.
+                        IQ Option: {selectedAssetMeta.binaryOptionsOfferedByBroker ? 'Open' : 'Unavailable/Closed'} · MT5:{' '}
+                        {selectedAssetMeta.mt5OfferedByBroker ? 'Open' : 'Unavailable/Closed'}
                       </p>
                     </div>
                   </div>
                 </div>
               </div>
             </div>
-          )}
+            );
+          })()}
 
           {activeNav === 'signals' && (
             <SignalsView
@@ -3663,6 +5391,7 @@ export default function App() {
               onSelectActiveAccount={handleSelectActiveBrokerAccount}
               onToggleAutoBrokerExecution={handleToggleAutoBrokerExecution}
               onConnectAccount={handleConnectBrokerAccount}
+              onSelectIqWallet={handleSelectIqWallet}
               onDisconnectAccount={handleDisconnectBrokerAccount}
               onSyncAccount={handleSyncBrokerAccount}
               onUpdateAccountRisk={handleUpdateBrokerAccountRisk}
@@ -3677,18 +5406,57 @@ export default function App() {
               onSyncHistory={handleSyncBrokerHistory}
               onReconcileOrders={handleReconcileBrokerOrders}
               onConnectIq={async () => {
+                if (brokerActionInFlightRef.current) {
+                  pushToast(
+                    'warning',
+                    'Connection Already Running',
+                    'Another broker connection request is already in progress. Please wait a moment.'
+                  );
+                  return;
+                }
+                brokerActionInFlightRef.current = true;
                 setBusy(true);
+                console.info('[NovaTrade] iq_legacy_connect_request_start', {
+                  route: '/api/broker/iq/connect',
+                });
                 try {
-                  const r = await apiRequest<{ message: string }>('/api/broker/iq/connect', {
+                  const r = await apiRequest<{
+                    connected?: boolean;
+                    accountType?: string | null;
+                    message?: string;
+                    error?: string;
+                  }>('/api/broker/iq/connect', {
                     method: 'POST',
                     headers: authHeaders,
                     body: JSON.stringify({}),
                   });
-                  pushToast('info', 'IQ Option Connector', r.message);
-                  await refreshPlatformState();
+                  console.info('[NovaTrade] iq_legacy_connect_request_complete', {
+                    connected: Boolean(r?.connected),
+                    accountType: r?.accountType ?? null,
+                  });
+                  if (r?.connected === true) {
+                    pushToast(
+                      'success',
+                      'IQ Option Connected',
+                      r.message || `IQ Option session connected (${r.accountType || 'VERIFIED'}).`
+                    );
+                  } else {
+                    pushToast(
+                      'error',
+                      'IQ Option Not Connected',
+                      sanitizeErrorMessage(r?.message || r?.error, 'IQ Option session could not be verified.')
+                    );
+                  }
+                  brokerActionInFlightRef.current = false;
+                  await refreshPlatformState(true);
                 } catch (err) {
-                  pushToast('error', 'IQ Option Connection Failed', err instanceof Error ? err.message : 'Unable to connect.');
+                  const msg = sanitizeErrorMessage(err, 'Unable to connect to IQ Option connector.');
+                  console.warn('[NovaTrade] iq_legacy_connect_request_failed', { error: msg });
+                  pushToast('error', 'IQ Option Connection Failed', msg);
+                  brokerActionInFlightRef.current = false;
+                  await refreshPlatformState(true);
                 } finally {
+                  brokerActionInFlightRef.current = false;
                   setBusy(false);
                 }
               }}
@@ -3912,7 +5680,7 @@ export default function App() {
         title={confirmState.payload ? 'Arm Autonomous Paper Mode?' : 'Pause Autonomous Paper Mode?'}
         description={
           confirmState.payload
-            ? `Starts the server-side autonomous scheduler scanning ${aiSettings?.enabledAssets.length ?? 6} instruments every ${aiSettings?.scanIntervalSeconds ?? 60}s and opening validated PAPER trades within your risk limits. Real-money broker execution remains locked.`
+            ? `Starts the server-side autonomous scheduler scanning ${aiSettings?.enabledAssets.length ?? 6} instruments every ${aiSettings?.scanIntervalSeconds ?? 60}s within your risk limits${activeSidebarBroker?.connected ? ` (auto broker routing: ${sidebarExecutionLabel})` : ' (paper simulation)'}.`
             : 'Pauses autonomous paper trade scanning while keeping open trade expiry monitoring active.'
         }
         confirmLabel={confirmState.payload ? 'Arm Autonomous Mode' : 'Pause Autonomous Mode'}
